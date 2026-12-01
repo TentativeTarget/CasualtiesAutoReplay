@@ -1,37 +1,72 @@
 # Casualties: Replay
 
- **Casualties: Unknown** 的多人战局回放Mod 适用于**Casualties: Together v5.5.2** 的战局回放伴生插件。
+给 **Casualties: Unknown** 的多人 Mod **Casualties: Together** 用的战局回放伴生插件。
 
 录制的是**服务器视角的完整网络消息流**，回放时用一个假的传输层把这股流灌回**原版客户端管线**——
 所以不需要为任何实体写序列化，也不要求游戏具备确定性。
 
-# 警告：由于插件实现方式等原因，在回放过程中不会被判定为作弊！
-#     如果观看的录像中没有使用指令的步骤（或在使用指令之前），所有操作都会被记录至成就！
+| | |
+|---|---|
+| 游戏 | Casualties: Unknown 1.0.2 |
+| 依赖 | BepInEx 5.4.23.5 · Casualties: Together **v5.5.5** · CUCoreLib 1.1 |
+| 录像格式 | `.ctrp` v7.7 |
+| 当前版本 | 0.3.0-e5362d4 |
 
-当前进度、已知问题、下一步计划见 [docs/STATUS.md](docs/STATUS.md)。
+> ⚠️ **警告：由于插件的实现方式，回放过程中不会被判定为作弊。**
+> 如果观看的录像里没有使用过指令（或在使用指令之前的那段操作），
+> 那些操作依然会被计入成就统计。如果在意成就，请先用指令再回放，或观看由自己游玩的存档。
+
+兼容性是**硬校验**的：录像头里记了模组版本，版本对不上的文件会被明确拒绝，而不是放进去播出一堆错位的东西。
 
 ---
 
 ## 1. 功能
 
-| 功能 | 说明 |
-|---|---|
-| 全知录制 | 主机/专用服务器上自动录制：实体状态、广播消息、全图地形 |
-| 回放 | 假传输层 + 原版客户端管线，地形/实体/物品/商人全部一致（但是你现在也看不了商人） |
-| 自由相机 / 观战 | 回放中可脱离玩家视角自由观察（F3 观战、F4 自由相机，目前有小问题） |
-| 光箱（F8） | 录像卡片列表：预览图、层名、时长、玩家名/种族、种子等信息|
-| 剪辑器（F9） | 底部时间线、关键帧刻度、拖拽跳转、标记点 （目前不怎么好用）|
-| 片段导出 | F6 打入点/出点，导出自包含的片段（未测试，不建议使用） |
-| 特效还原 | 攻击动作、攻击特效、枪焰、碎屑、弹道、音效（含 2D 全局音效） |
-| 音乐还原 | 背景曲、战斗、捏玩偶等（但还有部分未能记录） |
+### 更新日志
+- **英文不那么本地化**：抱歉英文享受者，我尽力了；
+- **围绕UI操作**：为了不占用那么多快捷键，手柄模式除外；
+- **修复了内存无限制膨胀的BUG**：现在不会每秒无缘无故占用20MB的内存了（可能还会有一点，但是少了很多）；
+- **重做了跟随和自由相机**：现在用一个onclip的玩家做自由视角，freecam模式可以自己打指令切换，多一个选择挺好的；
+- **可以录制布娃娃状态**：可以看到自己的布娃娃状态了！之前是冻结的（MP转发机制的原因）；
+- **适配了Together5.5.5的生成时序**：改了一大堆东西啊！为什么5.5.5版本突然把生成顺序改了！
+- **现在可以查看商人界面了，棒！**：改noclip有一部分原因是为了这个；
+- **同步了自然生成的攀爬绳和藤蔓、菌索乱七八糟的**：现在玩家不会看起来悬浮在空中了；
+- **现在可以看到台词**：但是不保证是原来那句；
+- **支持了手柄（还有线性扳机！）**：手柄设计是用来进行各种运镜的，灰星摄影师！
+
+### 计划中的
+- **更多视角**：服务于复盘的各种信息视角、服务于录制镜头语言的视角；
+- **更完整的键位设置功能**：对，用于手柄的；
+- **更多的同步信息**：现在依旧有不少东西无法同步，伤心；
+
+
+### 录制
+- **全知录制**：主机/专用服务器上自动开启——实体状态、广播消息、全图地形一次不落（大概？）；
+- **假客户端注入**：只发给「其他客户端」的消息也能录到，开房间玩时不会缺失视角；
+- **本地事件补录**：攻击、攻击特效、枪口火焰、碎屑、弹道、后坐、布娃娃姿态、台词、音效、音乐。
+
+### 回放
+- **假传输层**：消息按录制时的时序灌回原版管线，地形/实体/物品/商人全部一致；
+- **状态通道**：灯光颜色/强度、水晶染色（目前只染了有效果的水晶）、背景墙装饰、商人状态、生成事件、攀爬实体（绳/藤蔓）；
+- **跳转**：任意位置 seek（场景重载 + 关键帧（并不）静默的快进）；
+- **相机**：跟随 / 观战 / 自由漫游，可绑定录像玩家视角；
+- **视角缩放**：滚轮或手柄扳机 L2/R2，默认 0.2×（拉近）–4.0×（拉远），带平滑；范围/速度/曲线在设置卡片里调。
+
+### 界面
+- **F8 光箱**：录像卡片列表（层原画、角色立绘、时长、玩家名/种族、种子），双击载入；
+- **F9 剪辑器**：时间线、关键帧刻度、拖拽跳转、标记点、倍速、片段打点；
+- **录制面板**：录制状态、开始/停止。
+
+### 片段
+- 打入点/出点，导出**不一定包含引导包**的片段。功能不一定可用且仍属实验，重要素材建议保留原始整场录像。
 
 ---
 
 ## 2. 安装
 
-1. 游戏本体（1.0.2）+ BepInEx 5.4.23.5
-2. 安装前置：Casualties: Together 5.5.2
-3. 把本插件放进 plugins/Together 目录（dll 与 ui 素材放同一目录即可）
+1. 游戏本体 1.0.2 + BepInEx 5.4.23.5；
+2. Casualties: Together **5.5.5** 及其依赖 `CUCoreLib.dll`；
+3. 把本插件放进 Together 目录：
 
 ```
 BepInEx/plugins/Together/
@@ -39,35 +74,43 @@ BepInEx/plugins/Together/
 └── replay_ui/                 # 可选素材（层原画、角色图、按钮图）
 ```
 
-`replay_ui/` 缺失也能运行，只是卡片背景会用游戏内贴图代替（图标形式的部分直接消失）。
+`replay_ui/` 缺失也能跑，只是卡片背景改用游戏内贴图。
+层原画和角色立绘是游戏资源，仓库不包含；插件会**自动从游戏内存缓存**，进过一次世界就齐了，不需要外部工具。
+
+录像目录：`%LocalAppData%Low\Orsoniks\CasualtiesUnknown\mp_replays\`（`*.ctrp`）
 
 ---
 
 ## 3. 热键
 
+默认只占下面这几个键，其余都在面板里点或自己绑（**设置 → 输入**，改完即时生效）：
+
 | 键 | 作用 |
 |---|---|
 | **F5** | 开始 / 停止录制（仅主机或专用服务器） |
-| **F6** | 片段打点（入点 / 出点，第二次按导出） |
-| **F7** | 录制面板（槽位按钮、状态、最近录像） |
-| **F8** | 光箱（录像列表 + 详情） |
-| **F9** | 剪辑器（时间线、跳转） |
-| **F10** | 倍速 0.25 / 0.5 / 1 / 2 / 4 / 8 |
-| **空格** | 播放 / 暂停（剪辑器打开时） |
-| **F1 / F2** | 后退 / 前进 10 秒 |
-| **F3** | 观战模式（照抄 Mod 自带 UI） |
-| **F4** | 自由相机 |
-| **F11** | 动画状态诊断（需 `[Debug] Diagnostics=true`） |
-| **F12** | 重载 `replay_ui` 贴图（Shift+F12 导出资源名，需 `Diagnostics=true`） |
+| **F8** | 光箱（录像列表） |
+| **F9** | 剪辑器 / 覆盖层开关 |
+| **F4** | 跟随 ↔ 自由漫游（`Shift+F4` = 旧自由相机，应急） |
+| **滚轮** | 视角缩放 |
 
-热键有两种改法，二选一即可：
+其余操作默认都无键，剪辑器里都有按钮：播放/暂停、倍速（0.25×–8×）、±10 秒、观战切目标、自由漫游、打点/导出、缩放归位。
+`F6`/`F7` 已经不占键了（片段打点改由录制面板的「入点/出点」按钮）。
 
-1. **游戏内**：设置 → 输入页里会多出「回放: …」若干条，直接点着改，跟游戏自带按键一样存盘；
-2. **配置文件**：`[Keys]` 段，值写 Unity `KeyCode` 的名字（`F5` / `Space` / `Mouse0` / `LeftControl` …），大小写不敏感。
+### 手柄（我用的 DualSense，直连 HID）
 
-游戏内改键优先；`UseGameKeybinds = false` 可以关掉注册、只用配置文件。写错名字会回退默认键并在日志里报一行。
+| 键 | 作用 |
+|---|---|
+| **L2 / R2** | 缩放（线性扳机） |
+| **左摇杆** | 自由漫游移动 |
+| ○ | 开关剪辑器 |
+| × / □ / △ | 暂停继续 / 光箱 / 录制面板 |
+| Share | 缩放归位 1.0 |
+| Options | 自由漫游开关 |
+| L1 / R1 | 空 |
 
-录像目录：`%LocalAppData%Low\Orsoniks\CasualtiesUnknown\mp_replays\`（`*.ctrp`）
+面板关着时，除 ○ 以外全部按键都输出给游戏，角色照常不能操作，有需要以后再改。
+
+> ⚠️ 想让手柄生效，**Steam 里这个游戏的「输入转换」必须关掉**——开着时 Steam 会独占 HID，扳机和摇杆都读不到！
 
 ---
 
@@ -81,14 +124,10 @@ dotnet build CasualtiesReplay.csproj -c Release
 
 # 自定义路径：
 dotnet build CasualtiesReplay.csproj -c Release -p:GameDir="D:\Games\Casualties Unknown"
-# 或
-$env:CU_GAME_DIR = "D:\Games\Casualties Unknown"; dotnet build -c Release
 ```
 
-产物会自动复制到 `$(GameDir)/BepInEx/plugins/Together/`。
-
-**不依赖 NuGet 联网**：所有依赖（BepInEx、0Harmony、CasualtiesMP、LiteEntitySystem、
-LiteNetLib、K4os.LZ4、Unity 各模块）都是对游戏目录的纯文件引用。
+产物自动复制到 `$(GameDir)/BepInEx/plugins/Together/`。
+**不依赖 NuGet 联网**：BepInEx、0Harmony、CasualtiesMP、LiteEntitySystem、LiteNetLib、K4os.LZ4、Unity 各模块全部是对游戏目录的文件引用。
 
 ---
 
@@ -100,79 +139,58 @@ LiteNetLib、K4os.LZ4、Unity 各模块）都是对游戏目录的纯文件引�
 |---|---|---|---|
 | Recording | `AutoRecordOnSession` | true | 主机进世界自动开录 |
 | Recording | `EnablePhantomPlayer` | true | 用幽灵玩家接收实体状态 |
-| Recording | `InjectFakeClient` | true | 注入假客户端 id，录到"只发给其他客户端"的消息 |
+| Recording | `InjectFakeClient` | true | 注入假客户端 id，录到只发给别人的消息 |
 | Recording | `FakeClientId` | 250 | 假客户端 id（不要和真实玩家冲突） |
+| Recording | `CaptureAllEffects` | true | 连实例化特效与全部动画状态一起录（体积会涨） |
 | Recording | `OutputDir` | 空 | 录像目录，空则用 persistentDataPath |
-| Recording | `CaptureAllEffects` | true | 记录实例化特效与全部 `Animator.Play`（体积会涨） |
-| Replay | `BlockMoveInput` | true | 观看时屏蔽输入，防止操纵录像里的角色 |
-| Replay | `PovBinding` | false | 视角绑到录像玩家（实验性） |
-| Replay | `MusicFallback` | false | 录像里没音乐时是否补播一首（关=严格按原版） |
-| Replay | `AutoSpectator` | true | 进入世界后自动开无 HUD 观战 |
-| Debug | `Diagnostics` | false | 开启诊断探针与 dump（会写文件，平时保持关闭） |
+| Playback | `FreezeUntilTerrain` | true | 地形铺完之前冻结时钟 |
+| Playback | `AllowVersionMismatch` | false | 允许播放版本不符的录像（不建议） |
+| Replay | `AutoSpectator` | true | 进入回放后自动开无 HUD 观战 |
+| Replay | `BlockMoveInput` | false | 屏蔽移动输入，防止操纵录像里的角色 |
+| Replay | `ZoomEnabled` | true | 滚轮 / 手柄缩放 |
+| Replay | `ZoomMin` / `ZoomMax` | 0.2 / 4.0 | 拉近上限 / 拉远上限 |
+| Replay | `ZoomTriggerRate` | 3.7 | 扳机缩放速度（推到底时每秒的倍率） |
+| Replay | `ZoomSmoothRate` | 8 | 缩放平滑速率（越大越跟手） |
+| Replay | `PadEnabled` | true | 手柄支持 |
+| Replay | `FreeWalkSpeed` | 50 | 自由漫游速度上限（左摇杆推到底，世界单位/秒） |
+| Replay | `MusicFallback` | false | 录像里没音乐时补播一首（关=严格按原版） |
+| Debug | `Diagnostics` | false | 诊断探针与 dump（会写文件，平时保持关闭） |
 | Debug | `PatchDisable` | 空 | 逗号分隔的补丁名，跳过安装（诊断用） |
 
----
-
-## 6. 目录结构
-
-```
-CasualtiesReplay.csproj
-README.md  CHANGELOG.md  LICENSE
-art_src/                    自制图标源文件（打包进 replay_ui/）
-docs/
-├── STATUS.md               进度、已验证结论、已知问题、下一步
-├── ARCHITECTURE.md         录制/回放原理
-├── FORMAT.md               .ctrp 二进制格式（记录类型/Fx 子类型/meta）
-└── PITFALLS.md             踩过的坑
-src/
-├── Core/                   入口、反射桥、回放推进、格式、音乐、相机
-│   ReplayPlugin.cs         BepInEx 入口、配置、每帧调度
-│   ReplayBridge.cs         反射桥：访问 Mod 的 internal Net / LES
-│   ReplayPump.cs           回放端：时钟、投递、跳转、特效/声音重放
-│   ReplayMode.cs           回放态：相机/观战/世界准备/清理
-│   ReplayFormat.cs         .ctrp 读写、LZ4 分块、索引、关键帧
-│   ReplayTransport.cs      假传输层（把回放流伪装成网络）
-│   ReplayPeer.cs           幽灵观察者（LES 全知基线）
-│   ReplayMusic.cs          音乐：背景曲 / 威胁 drone / 成就音效序列
-│   ReplayTracer.cs         弹道线绘制
-│   ReplayRecoil.cs         枪械后坐
-│   ReplayGuardPose.cs      守卫姿势
-│   ReplayTalker.cs         台词气泡
-│   ReplaySpectator.cs      观战 / 自由相机
-│   ReplayArtPack.cs        replay_ui → 单文件素材包
-│   ReplaySfx / ReplayTeslaTimer / ReplayRing / ReplayFileInfo
-├── Recording/              录制端
-│   ReplayRecorder.cs       消息流、快照、元数据
-│   ReplayRecorder.Shot.cs  弹道/音效/姿势等"本地事件"（partial）
-│   ReplayChunks.cs         全图地形快照（哈希增量 + 分帧发送）
-│   ReplayTalkerRecord.cs   台词补录
-├── Patches/                Harmony 与输入
-│   ReplayPatches.cs        所有补丁（录制钩子 + 回放屏蔽）
-│   ReplayDeathHook.cs      泛化死亡补录
-│   ReplayHotkeys / ReplayKeys / ReplayGameKeys   热键
-│   ReplayConsoleCommand.cs 控制台命令
-├── Ui/                     IMGUI 面板
-│   ReplayLightboxUi.cs     F8 光箱
-│   ReplayEditorUi.cs       F9 剪辑器
-│   ReplayRecordUi.cs       F7 录制面板
-│   ReplayUiAssets.cs       UI 贴图加载（游戏素材 + replay_ui 覆盖）
-│   ReplayNineSlice / ReplayFilmStrip / ReplaySettingsPage
-└── Diagnostics/            诊断探针（[Debug] Diagnostics=true 才启用）
-    ReplayDiag / ReplayNearProbe / ReplayNpcProbe / ReplayDeathProbe
-    ReplayDestroyProbe / ReplayGapProbe / ReplayDeepProfiler
-```
+缩放范围/扳机速度/曲线、漫游速度/曲线这几项，在游戏设置的「**Casualties: Replay**」分组里都有滑条，拖动即生效并写回 cfg，不用改文件。
 
 ---
 
-## 7. 文档
+## 6. 已知问题
+
+- **片段导出**仍属实验，不建议作为唯一保存手段；
+- **音乐**只记录了部分（背景曲、威胁主题、成就音效序列），少数场景可能安静；
+- 录像格式随版本前进（当前 7.7），老录像需用对应版本播放。
+
+---
+
+## 7. 版本与兼容
+
+| 插件 | Casualties: Together | 录像格式 |
+|---|---|---|
+| 0.3.0 | 5.5.5 | 7.7 |
+| 0.2.2 | 5.5.2 | 7.3 |
+| 0.2.1 | 5.5.2 | 7.2 |
+| 0.2.0 | 5.5.2 | 7.1 |
+
+（0.2.0–0.2.2 都跑在 Together 5.5.2 上；CUCoreLib 1.1 是 Together 5.5.2 起就要求的依赖。）
+
+---
+
+## 8. 文档
 
 - [docs/STATUS.md](docs/STATUS.md) —— 进度、已验证结论、已知问题、下一步
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 录制/回放原理
 - [docs/FORMAT.md](docs/FORMAT.md) —— `.ctrp` 二进制格式（v7）
-- [docs/PITFALLS.md](docs/PITFALLS.md) —— **踩过的坑**（强烈建议先读）
+- [docs/PITFALLS.md](docs/PITFALLS.md) —— **踩过的坑**（想改这个 Mod 的话先读）
 
 ---
 
-## 8. 免责
+## 9. 声明
 
 个人使用的 Mod，未做兼容性保证。录像只包含游戏内数据，不含任何账号信息。
