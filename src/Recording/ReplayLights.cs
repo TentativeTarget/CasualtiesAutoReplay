@@ -42,6 +42,8 @@ namespace Together.Replay
                 {
                     if (l == null || l.gameObject == null || !l.gameObject.scene.IsValid()) continue;
                     if (Vector2.Distance(l.transform.position, me) > 60f) continue;
+                    // 关着的灯不录：多半是游戏自己的剔除/视距关闭，录进去回放端会把它永久关掉
+                    if (!l.enabled || l.intensity <= 0.001f) continue;
                     _buf.Add(l);
                 }
 

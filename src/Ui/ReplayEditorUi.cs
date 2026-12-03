@@ -38,12 +38,16 @@ namespace Together.Replay
             else ReplaySfx.Close();
         }
 
+        static float _styleScale = -1f;
+
         static void Styles()
         {
-            if (_big != null) return;
-            _big = new GUIStyle(GUI.skin.label) { fontSize = 15, fontStyle = FontStyle.Bold };
-            _small = new GUIStyle(GUI.skin.label) { fontSize = 12 };
-            _mono = new GUIStyle(GUI.skin.label) { fontSize = 11 };
+            float sc = ReplayUiScale.Factor;
+            if (_big != null && Mathf.Abs(sc - _styleScale) < 0.001f) return;
+            _styleScale = sc;
+            _big = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(15), fontStyle = FontStyle.Bold };
+            _small = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(12) };
+            _mono = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(11) };
         }
 
         static string Fmt(long ms)
@@ -83,26 +87,42 @@ namespace Together.Replay
             long dur = ReplayPump.DurationMs;
             if (dur <= 0) dur = 1;
 
-            GUI.Label(new Rect(pad, y, 200 * sc, 22 * sc), "回放剪辑器", _big);
+            GUI.Label(new Rect(pad, y, 200 * sc, 22 * sc), ReplayText.T("回放剪辑器"), _big);
             GUI.Label(new Rect(pad + 110 * sc, y + 3 * sc, 220 * sc, 20 * sc),
                 Fmt(cur) + " / " + Fmt(dur) + "   " + ReplayPump.Speed + "x", _small);
 
+            // 按钮宽度按文字自适应（英文比中文长，固定宽度会换行）
             float bx = pad + 330 * sc;
-            if (Btn(new Rect(bx, y, 64 * sc, 24 * sc), ReplayPump.IsPaused ? "继续" : "暂停")) ReplayPump.TogglePause();
-            if (Btn(new Rect(bx + 70 * sc, y, 64 * sc, 24 * sc), "停止")) ReplayPump.Stop("editor");
-            if (Btn(new Rect(bx + 140 * sc, y, 64 * sc, 24 * sc), ReplayPump.Speed + "x"))
-                ReplayPump.SetSpeed(ReplayPump.Speed >= 8f ? 0.25f : ReplayPump.Speed * 2f);
-            if (Btn(new Rect(bx + 210 * sc, y, 56 * sc, 24 * sc), "«10"))   Step(-10000);
-            if (Btn(new Rect(bx + 270 * sc, y, 56 * sc, 24 * sc), "10»"))   Step(10000);
-            if (Btn(new Rect(bx + 330 * sc, y, 56 * sc, 24 * sc), "«60"))   Step(-60000);
-            if (Btn(new Rect(bx + 390 * sc, y, 56 * sc, 24 * sc), "60»"))   Step(60000);
-            if (Btn(new Rect(bx + 450 * sc, y, 96 * sc, 24 * sc), "下一关键帧")) StepToNextKeyframe();
+            float bh = 24 * sc;
+            float gap = 6 * sc;
 
-            // 标记
-            if (Btn(new Rect(Screen.width - pad - 210 * sc, y, 90 * sc, 24 * sc), "打标记 (右键)"))
-                _markers.Add(cur);
-            if (Btn(new Rect(Screen.width - pad - 112 * sc, y, 100 * sc, 24 * sc), "清空标记"))
-                _markers.Clear();
+            void ABtn(string text, System.Action act, float minW = 40f)
+            {
+                float w = Mathf.Max(minW * sc, ReplayRecordUi.Measure(text, sc));
+                if (Btn(new Rect(bx, y, w, bh), text)) act?.Invoke();
+                bx += w + gap;
+            }
+
+            ABtn(ReplayPump.IsPaused ? ReplayText.T("继续") : ReplayText.T("暂停"), () => ReplayPump.TogglePause());
+            ABtn(ReplayText.T("停止"), () => ReplayPump.Stop("editor"));
+            ABtn(ReplayPump.Speed + "x", () => ReplayPump.SetSpeed(ReplayPump.Speed >= 8f ? 0.25f : ReplayPump.Speed * 2f), 34f);
+            ABtn("«10", () => Step(-10000), 42f);
+            ABtn("10»", () => Step(10000), 42f);
+            ABtn("«60", () => Step(-60000), 42f);
+            ABtn("60»", () => Step(60000), 42f);
+            ABtn(ReplayText.T("下一关键帧"), () => StepToNextKeyframe());
+            ABtn(ReplayText.T("观战"), () => ReplaySpectator.Next());
+            ABtn(ReplayMode.FreeWalk ? ReplayText.T("自由漫游 ✓") : ReplayText.T("自由漫游"), () => ReplayMode.ToggleFreeWalk());
+
+            // 标记（右对齐，同样自适应）
+            string markText = ReplayText.T("打标记 (右键)");
+            string clearText = ReplayText.T("清空标记");
+            float mw = Mathf.Max(60 * sc, ReplayRecordUi.Measure(markText, sc));
+            float cw = Mathf.Max(60 * sc, ReplayRecordUi.Measure(clearText, sc));
+            float cx = Screen.width - pad - cw;
+            float mx = cx - gap - mw;
+            if (Btn(new Rect(mx, y, mw, bh), markText)) _markers.Add(cur);
+            if (Btn(new Rect(cx, y, cw, bh), clearText)) _markers.Clear();
 
             y += 32 * sc;
 

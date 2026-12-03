@@ -9,15 +9,58 @@ namespace Together.Replay
     internal static class ReplayWallholesApply
     {
         static GameObject _prefab;
+        static int _lastSkipBiome = int.MinValue;
+
+        // 已经建好的墙洞对象。EnsureParallaxBackgrounds 每 2 秒会调一次 ReapplyWallholes，
+        // 以前这里每次都 Clear() + 重新 Instantiate 103 个对象 —— 正好是"隔一秒卡一下 + 闪一下"的来源。
+        // 只要同一层、数量一致且对象都还在，就直接跳过。
+        static readonly List<GameObject> _made = new List<GameObject>();
+        static int _madeBiome = int.MinValue;
+        static int _madeCount = -1;
+
+        static int CurrentBiome()
+        {
+            try
+            {
+                var w = WorldGeneration.world;
+                return w != null ? w.biomeDepth : int.MinValue;
+            }
+            catch { return int.MinValue; }
+        }
 
         public static void Apply(byte[] data)
         {
             try
             {
+                if (data == null || data.Length < 5) { Clear(); return; }   // 当前层没有记录：清掉上一层留下的
                 int count = BitConverter.ToUInt16(data, 1);
                 int biome = BitConverter.ToUInt16(data, 3);
-                ReplayLog.Info("replay: 应用背景墙装饰 count=" + count + " biome=" + biome + " len=" + data.Length);
                 if (count <= 0 || data.Length < 5 + count * 24) return;
+
+                // 背景墙装饰（原版 Special/wallholes）只在**生成它的那一层**有意义：
+                // 游戏里只有 biome 0 会生成这 100 来个洞（WorldCreateBackground 的 biomeDepth==0 分支）。
+                // 不判层的话，跳转到深层时 ReapplyWallholes 会把第 0 层的洞原样铺到第 7 层 ——
+                // 实测日志：层已经 depth=7，还在打 "背景墙装饰 103/103 个（层 0）"。
+                int cur = CurrentBiome();
+                if (cur >= 0 && cur != biome)
+                {
+                    if (_lastSkipBiome != cur)
+                    {
+                        _lastSkipBiome = cur;
+                        ReplayLog.Info("replay: 背景墙装饰属于层 " + biome + "，当前层 " + cur + " —— 跳过（并清掉遗留）");
+                    }
+                    Clear();
+                    return;
+                }
+
+                _lastSkipBiome = int.MinValue;
+
+                // 同一层、数量一致、对象都还在 → 不重建
+                int alive = 0;
+                for (int i = 0; i < _made.Count; i++) if (_made[i] != null) alive++;
+                if (alive == count && _madeBiome == biome && _madeCount == count) return;
+
+                ReplayLog.Info("replay: 应用背景墙装饰 count=" + count + " biome=" + biome + " len=" + data.Length);
 
                 Clear();
 
@@ -47,9 +90,12 @@ namespace Together.Replay
 
                     var a = go.GetComponent<AudioSource>();
                     if (a != null) a.pitch = pitch;
+                    _made.Add(go);
                     made++;
                 }
 
+                _madeBiome = biome;
+                _madeCount = count;
                 ReplayLog.Info("replay: 背景墙装饰 " + made + "/" + count + " 个（层 " + biome + "）");
             }
             catch (Exception e) { ReplayLog.Warn("replay: 背景墙装饰失败 " + e.Message); }
@@ -57,6 +103,15 @@ namespace Together.Replay
 
         public static void Clear()
         {
+            for (int i = 0; i < _made.Count; i++)
+            {
+                var go = _made[i];
+                if (go != null) UnityEngine.Object.Destroy(go);
+            }
+            _made.Clear();
+            _madeBiome = int.MinValue;
+            _madeCount = -1;
+
             try
             {
                 foreach (var t in Resources.FindObjectsOfTypeAll<Transform>())

@@ -12,6 +12,7 @@ namespace Together.Replay
             public uint Records;
             public int MinBiome;
             public int MaxBiome;
+            public bool Training;
             public int Keyframes;
             public bool HasBootstrap;
             public bool IsClip;
@@ -100,7 +101,8 @@ namespace Together.Replay
                     string meta = System.Text.Encoding.UTF8.GetString(h, 34, Math.Min(ml, 460));
                     info.HasBootstrap = HasBootstrapMeta(meta);
                     info.IsClip = meta.Contains("mode=clip");
-                    info.SeedHex = Meta(meta, "seedhex");
+                    info.Training = Meta(meta, "train") == "1";
+            info.SeedHex = Meta(meta, "seedhex");
                     info.SeedHash = Meta(meta, "seedhash");
                     info.Rng0 = Meta(meta, "rng0");
                     info.Names = Meta(meta, "names");
@@ -149,22 +151,23 @@ namespace Together.Replay
 
         public static string FormatText(in Info info) => "v" + info.Version + "." + info.Minor;
 
-        // 层名（按 Worldgen_02..12 的资源名对应；0 是起始层）
+        // 兜底层名（正常情况下用 Locale.GetOther("layertitleN") 取，跟游戏同一份文案）。
+        // 下标与 WorldGeneration.Start 一致：biomeTitles[i] = Locale "layertitle" + (i+1)，
+        // 也就是 layer 0 是"砾石荒原"，不是训练场（以前这里错开一位，见 HANDOVER 6.9）。
         static readonly string[] LayerNames =
         {
-            "训练场",            // 0  训练场（正常流程不会出现，仅教学关）
-            "砾石荒原",          // 1  layertitle1
-            "深层砾石带",        // 2  layertitle2
-            "干旱沙漠",          // 3  layertitle3
-            "辐射废土",          // 4  layertitle4
-            "深林丛渊",          // 5  layertitle5
-            "覆冰断崖",          // 6  layertitle6
-            "真菌洼地",          // 7  layertitle7
-            "晶蚀空穴",          // 8  layertitle8
-            "地热喷口",          // 9  layertitle9
-            "必须抵达之地",      // 10 layertitle10
-            "猩红长阶",          // 11 layertitle11
-            "某个实验室",        // 12 layertitle12（地球 · 某个实验室...）
+            "砾石荒原",          // 0  layertitle1
+            "深层砾石带",        // 1  layertitle2
+            "干旱沙漠",          // 2  layertitle3
+            "辐射废土",          // 3  layertitle4
+            "深林丛渊",          // 4  layertitle5
+            "覆冰断崖",          // 5  layertitle6
+            "真菌洼地",          // 6  layertitle7
+            "晶蚀空穴",          // 7  layertitle8
+            "地热喷口",          // 8  layertitle9
+            "必须抵达之地",      // 9  layertitle10
+            "猩红长阶",          // 10 layertitle11
+            "某个实验室",        // 11 layertitle12（地球 · 某个实验室...）
         };
 
         /// <summary>
@@ -204,17 +207,35 @@ namespace Together.Replay
             catch { return null; }
         }
 
+        /// <summary>
+        /// 和 WorldGeneration.Start 完全相同的取词方式：`Locale.GetOther("layertitle" + (i+1))`。
+        /// 好处是主菜单（world == null）也能拿到正确层名，不用等世界生成。
+        /// </summary>
+        static string LocaleTitle(int depth)
+        {
+            try
+            {
+                var s = Locale.GetOther("layertitle" + (depth + 1));
+                if (string.IsNullOrEmpty(s)) return null;
+                return s.Replace("\n", "·");
+            }
+            catch { return null; }
+        }
+
         public static string LayerName(int biome)
         {
-            if (biome < 0) biome = 0;          // 未知层统一按层 0（训练场）处理
-            var gt = GameTitle(biome);
+            if (biome < 0) biome = 0;
+            var gt = GameTitle(biome);                       // 世界里：直接用游戏自己的数组
             if (!string.IsNullOrEmpty(gt)) return gt;
+            var lt = LocaleTitle(biome);                     // 主菜单：走同一份本地化表
+            if (!string.IsNullOrEmpty(lt)) return lt;
             if (biome >= LayerNames.Length) return "层 " + biome;
-            return LayerNames[biome];
+            return LayerNames[biome];                        // 最后才用兜底表
         }
 
         public static string LayerText(in Info info)
         {
+            if (info.Training) return "训练场";
             if (info.MaxBiome < info.MinBiome) return "未知层";
 
             // 片段：从「入点层」到「出点层」；整段录像：只写最后所在层

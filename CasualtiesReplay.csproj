@@ -10,9 +10,9 @@
     <AssemblyName>CasualtiesReplay</AssemblyName>
     <RootNamespace>Together.Replay</RootNamespace>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <Version>0.2.2</Version>
-    <AssemblyVersion>0.2.2.0</AssemblyVersion>
-    <FileVersion>0.2.2.0</FileVersion>
+    <Version>0.3.1</Version>
+    <AssemblyVersion>0.3.1.0</AssemblyVersion>
+    <FileVersion>0.3.1.0</FileVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
 
     <!--
@@ -27,7 +27,23 @@
     <ManagedDir>$(GameDir)\CasualtiesUnknown_Data\Managed</ManagedDir>
     <BepInExCore>$(GameDir)\BepInEx\core</BepInExCore>
     <ModDir>$(GameDir)\BepInEx\plugins\Together</ModDir>
+    <!-- 5.5.5 起 CUCoreLib.dll 挪进了 plugins/Together/；老版本在 plugins/ 下，两种都支持 -->
+    <CucoreLibPath Condition="Exists('$(ModDir)\CUCoreLib.dll')">$(ModDir)\CUCoreLib.dll</CucoreLibPath>
+    <CucoreLibPath Condition="'$(CucoreLibPath)' == ''">$(ModDir)\..\CUCoreLib.dll</CucoreLibPath>
   </PropertyGroup>
+
+  <!--
+    自带素材：手柄示意图（replay_ui/Joystick_DS.png）。
+    以前它只在 pak 里，清掉 pak 后手柄面板会因为缺图而整个不显示（2026-12-04 踩过），
+    所以构建时始终拷一份散文件到 replay_ui/ —— pak 里没有也能回退到它。
+  -->
+  <ItemGroup Condition="Exists('assets\Joystick_DS.png')">
+    <None Include="assets\Joystick_DS.png" CopyToOutputDirectory="Never" />
+  </ItemGroup>
+  <Target Name="CopyBundledArt" AfterTargets="Build" Condition="Exists('assets\Joystick_DS.png')">
+    <MakeDir Directories="$(ModDir)\replay_ui" />
+    <Copy SourceFiles="assets\Joystick_DS.png" DestinationFolder="$(ModDir)\replay_ui" SkipUnchangedFiles="true" />
+  </Target>
 
   <!-- BepInEx 5 本体 + Harmony -->
   <ItemGroup>
@@ -47,8 +63,11 @@
       <HintPath>$(ModDir)\CasualtiesMP.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UnityEngine.ProfilerModule">
+      <HintPath>$(ManagedDir)\UnityEngine.ProfilerModule.dll</HintPath>
+    </Reference>
     <Reference Include="CUCoreLib">
-      <HintPath>$(ModDir)\..\CUCoreLib.dll</HintPath>
+      <HintPath>$(CucoreLibPath)</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="LiteEntitySystem">
@@ -91,8 +110,13 @@
       <HintPath>$(ManagedDir)\Unity.Profiling.Core.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Unity.RenderPipelines.Core.Runtime">
+      <HintPath>$(ManagedDir)\Unity.RenderPipelines.Core.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="Unity.RenderPipelines.Universal.Runtime">
       <HintPath>$(ManagedDir)\Unity.RenderPipelines.Universal.Runtime.dll</HintPath>
+      <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.GridModule">
       <HintPath>$(ManagedDir)\UnityEngine.GridModule.dll</HintPath>
@@ -153,6 +177,7 @@
   <!-- public/ 是发布快照、dist/ 是打包产物，都不参与编译 -->
   <ItemGroup>
     <Compile Remove="public/**" />
+    <Compile Remove="SMB Backup/**" />
     <Compile Remove="dist/**" />
     <Compile Remove="bin/**" />
     <Compile Remove="obj/**" />

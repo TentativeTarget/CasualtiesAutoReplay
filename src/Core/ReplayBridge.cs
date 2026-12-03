@@ -93,6 +93,26 @@ namespace Together.Replay
             catch (Exception e) { ReplayLog.Warn("bridge: 注入假客户端失败 " + e.Message); return false; }
         }
 
+        /// <summary>
+        /// 当前联机玩家数（含我们注入的幽灵玩家）。用来判断"现在有没有真玩家"：
+        /// 有真玩家时不能再往广播列表里塞假 id —— 否则 mod 会向不存在的 id 发包，
+        /// 抛 "UNKNOWN PLAYER"，整轮 Server_SendToClients 中断 → 真玩家 10 秒超时掉线。
+        /// </summary>
+        public static int PlayerCount()
+        {
+            try
+            {
+                var f = typeof(ScavPlayer).GetField("ClientIdToPlayerDict",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                var d = f?.GetValue(null) as System.Collections.IDictionary;
+                if (d != null) return d.Count;
+                var d2 = typeof(ScavPlayer).GetField("BodyToPlayerDict",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(null) as System.Collections.IDictionary;
+                return d2?.Count ?? -1;
+            }
+            catch { return -1; }
+        }
+
         /// <summary>诊断：读两个广播列表的实际长度（假客户端还在不在）。</summary>
         public static string ListCounts()
         {
@@ -315,25 +335,133 @@ namespace Together.Replay
             get { try { return ClientEntityManager?.Tickrate ?? 0; } catch { return 0; } }
         }
 
-        /// <summary>销毁客户端当前所有实体（seek 前重置用）。返回销毁数量。</summary>
-        /// <summary>销毁场上所有 ScavPlayer 对象（seek 重开时避免残留空壳）。</summary>
+        /// <summary>
+        /// 销毁场上所有玩家对象（seek 重开时避免残留空壳）。
+        ///
+        /// **只清"确定是残留"的东西**，别把正在回放的玩家一起清掉：
+        ///   ① 所有 `ScavPlayer` 组件（本地空壳也在内）；
+        ///   ② `DontDestroyOnLoad` 场景里、没有 `ScavPlayer`、也没登记在 `BodyToPlayerDict` 的 `NetBody`
+        ///      （模组销毁实体时先摘组件、GameObject 留在常驻场景，就是这种）；
+        /// 以前还按名字扫 `None_Name_Player` / `spc`，结果把回放里**没名字的录像玩家**也一起删了，
+        /// 表现就是"玩家全消失"——那条已经去掉。
+        /// </summary>
+        /// <summary>找到"玩家这一坨"的根节点：名字牌、HUD 之类通常挂在身体之上，只删 Body 会留下名字。</summary>
+        static UnityEngine.GameObject PlayerRoot(UnityEngine.GameObject go)
+        {
+            try
+            {
+                var t = go.transform;
+                for (int i = 0; i < 4 && t.parent != null; i++)
+                {
+                    var p = t.parent;
+                    bool same = p.GetComponent<ScavPlayer>() != null
+                             || p.GetComponent<NetBody>() != null
+                             || p.GetComponent<Body>() != null
+                             || p.gameObject.name.StartsWith("Player")
+                             || p.gameObject.name.StartsWith("Body");
+                    if (!same) break;
+                    t = p;
+                }
+                return t.gameObject;
+            }
+            catch { return go; }
+        }
+
         public static int DestroyAllPlayers()
         {
             int n = 0;
+            var killed = new System.Text.StringBuilder();
+            var seen = new System.Collections.Generic.HashSet<int>();
+
+            // ① 我们打过标记的假身：无条件删（当前这一具也删——反正马上要重载场景）
+            try
+            {
+                foreach (var tag in UnityEngine.Object.FindObjectsOfType<ReplayMode.ReplayShellTag>(true))
+                {
+                    if (tag == null || tag.gameObject == null) continue;
+                    if (!seen.Add(tag.gameObject.GetInstanceID())) continue;
+                    if (killed.Length < 200) killed.Append(tag.gameObject.name).Append(" ");
+                    try { UnityEngine.Object.DestroyImmediate(tag.gameObject); n++; } catch { }
+                }
+            }
+            catch { }
+
             try
             {
                 foreach (var p in UnityEngine.Object.FindObjectsOfType<ScavPlayer>(true))
                 {
-                    if (p == null) continue;
+                    if (p == null || p.gameObject == null) continue;
+                    if (!seen.Add(p.gameObject.GetInstanceID())) continue;
+                    if (killed.Length < 200) killed.Append(p.gameObject.name).Append(" ");
                     try { UnityEngine.Object.DestroyImmediate(p.gameObject); n++; } catch { }
                 }
             }
             catch { }
+
+            // 只清常驻场景里的孤儿 NetBody：有 ScavPlayer 或已登记的是活人，绝不碰
+            try
+            {
+                foreach (var nb in UnityEngine.Object.FindObjectsOfType<NetBody>(true))
+                {
+                    if (nb == null || nb.gameObject == null) continue;
+                    if (nb.GetComponent<ScavPlayer>() != null) continue;
+
+                    bool registered = false;
+                    try { registered = nb.body != null && ScavPlayer.BodyToPlayerDict.ContainsKey(nb.body); } catch { }
+                    if (registered) continue;
+
+                    string sceneName = "";
+                    try { sceneName = nb.gameObject.scene.name; } catch { }
+                    if (sceneName != "DontDestroyOnLoad") continue;
+
+                    if (!seen.Add(nb.gameObject.GetInstanceID())) continue;
+                    if (killed.Length < 200) killed.Append(nb.gameObject.name).Append(" ");
+                    try { UnityEngine.Object.DestroyImmediate(nb.gameObject); n++; } catch { }
+                }
+            }
+            catch { }
+
+            // ③ 没登记进玩家字典的 Body：客户端自己的假身（可能连 NetBody 都有）。
+            //    必须在清空字典之前扫，否则录像玩家也会被判成"未登记"。
+            try
+            {
+                foreach (var b in UnityEngine.Object.FindObjectsOfType<Body>(true))
+                {
+                    if (b == null || b.gameObject == null) continue;
+                    bool inDict = false;
+                    try { inDict = ScavPlayer.BodyToPlayerDict.ContainsKey(b); } catch { }
+                    if (inDict) continue;
+                    var root = PlayerRoot(b.gameObject);
+                    if (root == null) continue;
+                    if (!seen.Add(root.GetInstanceID())) continue;
+                    if (killed.Length < 200) killed.Append("unreg:").Append(root.name).Append(" ");
+                    try { UnityEngine.Object.DestroyImmediate(root); n++; } catch { }
+                }
+            }
+            catch { }
+
+            // ④ 浮空名字牌：模组用 `PlayerNameTag_xxx` 命名，挂在哪儿因版本而异，
+            //    只删玩家根节点不一定带走它。场景马上重载，旧的牌子一起清掉最省事，
+            //    新回放里的玩家会自己重建。
+            try
+            {
+                foreach (var t in UnityEngine.Object.FindObjectsOfType<UnityEngine.Transform>(true))
+                {
+                    if (t == null || t.gameObject == null) continue;
+                    string nm = t.gameObject.name;
+                    if (!nm.StartsWith("PlayerNameTag_")) continue;
+                    if (!seen.Add(t.gameObject.GetInstanceID())) continue;
+                    if (killed.Length < 200) killed.Append("tag:").Append(nm).Append(" ");
+                    try { UnityEngine.Object.DestroyImmediate(t.gameObject); n++; } catch { }
+                }
+            }
+            catch { }
+
             try { ScavPlayer.ClientIdToPlayerDict.Clear(); } catch { }
             try { ScavPlayer.BodyToPlayerDict.Clear(); } catch { }
+            if (n > 0) ReplayLog.Info("replay: 清理玩家对象 " + n + " 个：" + killed.ToString().Trim());
             return n;
         }
-
         public static int DestroyAllClientEntities()
         {
             if (_clientManager == null) _clientManager = typeof(Net).GetProperty("ClientEntityManager", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);

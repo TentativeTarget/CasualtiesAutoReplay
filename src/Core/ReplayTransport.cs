@@ -13,7 +13,11 @@ namespace Together.Replay
 
         public void Shutdown() => ReplayPump.Stop("shutdown");
 
-        public void Update() => ReplayPump.Tick();
+        public void Update()
+        {
+            if (ReplayPlugin.SkipPumpTick) return;
+            ReplayPump.Tick();
+        }
 
         public void Kick(knetid clinetId, in string msg) { }
 

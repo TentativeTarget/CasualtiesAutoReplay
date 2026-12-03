@@ -46,6 +46,9 @@ namespace Together.Replay
             Dumping = true;
             _cursor = 0;
             _sent = 0;
+
+            // 批次头（Fx[29] ev=8）：回放端据此知道这批块属于哪个 epoch/layer
+            try { ReplayGenRecorder.OnBeginDump(forceFull); } catch { }
         }
 
         /// <summary>推进一帧；返回 true 表示这次 dump 做完了。</summary>
@@ -77,7 +80,7 @@ namespace Together.Replay
                 var block = GetBlock(tiles, cx, cy, out bool blockChanged);
                 if (block != null && (blockChanged || blockSent < MaxRedundantSends))
                 {
-                    ReplayRecorder.WriteChunk(block, block.Length);
+                    ReplayRecorder.WriteChunk(block, block.Length, (byte)(ReplayGenRecorder.Epoch & 0xFF));
                     BlockSent[key] = blockSent + 1;
                     _sent++;
                 }
@@ -88,7 +91,7 @@ namespace Together.Replay
                     var fluid = GetFluid(fluids, cx, cy, out bool fluidChanged);
                     if (fluid != null && (fluidChanged || fluidSent < MaxRedundantSends))
                     {
-                        ReplayRecorder.WriteChunk(fluid, fluid.Length);
+                        ReplayRecorder.WriteChunk(fluid, fluid.Length, (byte)(ReplayGenRecorder.Epoch & 0xFF));
                         FluidSent[key] = fluidSent + 1;
                         _sent++;
                     }

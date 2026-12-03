@@ -247,6 +247,7 @@ namespace Together.Replay
         public static void Tick()
         {
             if (!ReplayPump.IsActive) return;
+            if (ReplayPlugin.SkipPeriodicTicks) return;
             float now = Time.unscaledTime;
             if (now < _next) return;
             _next = now + 2f;

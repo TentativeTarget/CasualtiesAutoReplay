@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System;
 using System.Reflection;
 using LiteNetLib.Utils;
@@ -16,8 +17,18 @@ namespace Together.Replay
         public static bool IsActive { get; private set; }
         public static bool IsPaused { get; private set; }
         public static float Speed { get; private set; } = 1f;
+
+        /// <summary>录像里记的环境光档位（0=黑 1=暗 2=亮）；-1 = 旧录像没记。</summary>
+        public static int AmbientSetting = -1;
+
+        /// <summary>录像里记的 fullbright 状态；null = 没记。</summary>
+        public static bool? FullBright;
         public static uint DurationMs => _reader?.DurationMs ?? 0;
         public static uint PositionMs => (uint)Math.Min(_clockMs, 4294967295.0);
+
+        /// <summary>诊断：当前积压（地形保持队列 / 区块补写队列）。</summary>
+        public static int PendingTerrainHold { get { try { return _terrainHoldQueue.Count; } catch { return 0; } } }
+        public static int PendingChunks { get { try { return _chunkResend != null ? _chunkResend.Count : 0; } catch { return 0; } } }
 
         /// <summary>当前录像的关键帧时间点（毫秒），供时间轴打标记用。</summary>
         public static System.Collections.Generic.List<long> KeyframeTimes
@@ -75,7 +86,9 @@ namespace Together.Replay
         // 摊平投递：录的时候同一帧写进去的记录（dt=0）不能又在回放的一帧里全灌进去。
         // 区块消息尤其重（每条都会触发 tilemap 更新），单独限得更狠。
         const int MaxDispatchPerFrame = 300;
-        const int MaxChunksPerFrame = 48;
+        // 2026-12-01：查卡顿时从 48 降到 8，但真正的卡顿是素材扫描 + TypeByName（已修）。
+        // 8 太保守，回放补写 1000 块要 2 秒；取 24，配合 4ms 时间片兜底。
+        const int MaxChunksPerFrame = 24;
 
         static bool _netClientInited;
 
@@ -85,6 +98,10 @@ namespace Together.Replay
             if (_netClientInited) ReplayLog.Info("replay: 检测到网络关闭，下次回放将重建接收器");
             _netClientInited = false;
         }
+
+        /// <summary>最近一次"版本不匹配被拒绝"的完整提示（UI 用来弹红字）。</summary>
+        public static string RefuseMessage;
+        public static float RefuseUntil;
 
         public static bool Begin(string path)
         {
@@ -99,9 +116,51 @@ namespace Together.Replay
                 return false;
             }
 
+            // 版本不一致直接拒绝：5.5.5 给 SyncInfo/SyncBody 加了新的 SyncVar，实体状态长度变了，
+            // 旧录像读下去只会得到"玩家/怪物全消失 + 报 Not enough data"的坏画面。
+            if (!ReplayPlugin.AllowVersionMismatch && VersionMismatch(out var vmWhy))
+            {
+                string needMod = Meta("mod"), needGame = Meta("game"), needLes = Meta("les");
+                string advice = ReplayText.IsEnglish
+                    ? "This recording was made with Casualties: Together " + needMod
+                      + " (game " + needGame + ", LES " + needLes + "); current is "
+                      + ReplayVersion.ModVersion + " (game " + ReplayVersion.GameVersion
+                      + ", LES " + ReplayVersion.LesVersion + "). "
+                      + "Switch the multiplayer mod back to the recorded version to play it; "
+                      + "or set Playback/AllowVersionMismatch=true in BepInEx/config/casualties.together.replay.cfg "
+                      + "to force playback (entities may be missing or garbled)."
+                    : "这段录像录制于 Casualties: Together " + needMod
+                      + "（游戏 " + needGame + "，LES " + needLes + "）；当前是 "
+                      + ReplayVersion.ModVersion + "（游戏 " + ReplayVersion.GameVersion
+                      + "，LES " + ReplayVersion.LesVersion + "）。"
+                      + "请把多人模组换回录制时的版本再播放；"
+                      + "或在 BepInEx/config/casualties.together.replay.cfg 把 Playback/AllowVersionMismatch 设为 true 强行播放（会缺实体/错乱）。";
+                ReplayLog.Error("replay: 录像版本不匹配，已拒绝播放。需要模组 " + needMod
+                    + "（游戏 " + needGame + "，LES " + needLes + "），当前 " + ReplayVersion.ModVersion);
+                ReplayLog.Warn("replay: " + advice);
+                RefuseMessage = advice;
+                RefuseUntil = Time.unscaledTime + 12f;
+                try { ReplayRecordUi.SourceMismatch = vmWhy; } catch { }
+                try
+                {
+                    ReplayRecordUi.SetStatus(ReplayText.IsEnglish
+                        ? "Needs mod " + needMod + " (current " + ReplayVersion.ModVersion + "), playback refused"
+                        : "需要模组 " + needMod + "（当前 " + ReplayVersion.ModVersion + "），已拒绝播放");
+                }
+                catch { }
+                try { _reader.Dispose(); } catch { }
+                _reader = null;
+                Path = "";
+                return false;
+            }
+
+            // v7.7 起录像里带 Fx[29] 生成事件（epoch/layer/生成起止），回放用状态机对齐；
+            // 旧文件没有事件 → Enabled=false，退回原来的启发式。
+            try { ReplayGenState.Enabled = _reader.MinorVersion >= 7; } catch { }
+
             // meta 的 bootstrap 字段历史上会骗人（录制端的静态标志没清），所以按内容判定。
             HasBootstrapRecord = ScanBootstrapRecord();
-            ScanWallholes();
+            try { ReplayLayerScan.Start(_reader != null ? _reader.Path : null); } catch { }
             if (!HasBootstrapRecord)
             {
                 bool inWorldNow = false;
@@ -122,6 +181,18 @@ namespace Together.Replay
             }
 
             Path = path;
+            _chunkCache.Clear();
+            ReplayClimbablesApply.Reset();
+            InitialLoadDone = false;
+            BackfillDone = 0;
+            _initialHoldStart = 0f;
+            _initialIdleAt = 0f;
+            _chunkWorldRef = null;
+            _chunkResend = null;
+            _wasGenerating = false;
+            _terrainHoldQueue.Clear();
+            _terrainReady = false;
+            _terrainHoldAt = 0f;
             StartedAtRealtime = Time.realtimeSinceStartup;
             DispatchedChunks = 0; DispatchedLes = 0; DispatchedBroadcast = 0;
             if (_reader.Meta.TryGetValue("sky", out var skyHex) && skyHex != "none" && skyHex.Length == 6)
@@ -139,7 +210,31 @@ namespace Together.Replay
                 catch { }
             }
             if (_reader.Meta.TryGetValue("biome", out var biomeStr) && int.TryParse(biomeStr, out var biomeVal))
+            {
                 ReplayMode.SetRecordedBiome(biomeVal);
+
+                // 从"正在玩的第 5 层"直接开回放时，世界还停在现场；先把层号拨回录像开局层，
+                // 否则客户端会用第 5 层的状态去生成第 0 层的地形。
+                if (biomeVal >= 0)
+                {
+                    try
+                    {
+                        var w0 = WorldGeneration.world;
+                        if (w0 != null && w0.worldExists && w0.biomeDepth != biomeVal)
+                        {
+                            ReplayLog.Info("replay: 开局层号重置 " + w0.biomeDepth + " -> " + biomeVal);
+                            w0.biomeDepth = biomeVal;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // 环境光档位 / fullbright 是运行设置，不在场景数据里；不还原的话回放默认是全黑
+            AmbientSetting = -1;
+            if (_reader.Meta.TryGetValue("ambient", out var ambStr) && int.TryParse(ambStr, out var ambVal)) AmbientSetting = ambVal;
+            FullBright = null;
+            if (_reader.Meta.TryGetValue("fullbright", out var fbStr)) FullBright = fbStr == "1";
 
             _reader.Restart();
             _hasPending = false;
@@ -150,7 +245,18 @@ namespace Together.Replay
             Speed = 1f;
             IsActive = true;
 
+            // 回放不是真实对局：开播前把正在进行的录制停掉，别产出"回放内容的录像"
+            if (ReplayRecorder.IsRecording)
+            {
+                ReplayLog.Info("replay: 开始回放，先停掉正在进行的录制");
+                try { ReplayRecorder.Stop(); } catch (Exception ex) { ReplayLog.Warn("replay: 停止录制失败 " + ex.Message); }
+            }
+
             ReplayMode.Enter();
+            ReplaySpectator.ResetCamera();   // 跳转/重开：相机不能继续停在上一段录像的自由相机位置
+            ReplayCrystalsApply.Reset();     // 上一段录像缓存的水晶颜色不能套到这一份上
+            ReplayTradersApply.Reset();      // 商人状态缓存同样要清
+            ReplayGenState.Reset();          // 生成状态机清空
 
             // 让 Net 以一个"已连接的客户端"身份启动，复用原版客户端管线。
             ReplayBridge.Init();
@@ -176,12 +282,18 @@ namespace Together.Replay
                         ReplayLog.Warn("replay: 回退到 ShutdownReset");
                     }
                     _netClientInited = false;   // 接收器表也一并重建
+                }
 
-                    // 场景重载不一定清掉 ScavPlayer（有些是 DontDestroyOnLoad），
-                    // 不清就会每 seek 一次多出一对空壳玩家。
+                // 场景重载不一定清掉 ScavPlayer（有些是 DontDestroyOnLoad），
+                // 不清就会每 seek 一次多出一对空壳玩家。
+                // 注意：不能放在上面那个 if 里面——seek 前我们已经把 ClientEntityManager 销毁了，
+                // 这里往往是 null，导致"只有第一次能清、之后全残留"。
+                try
+                {
                     int killed = ReplayBridge.DestroyAllPlayers();
                     if (killed > 0) ReplayLog.Info("replay: 清理残留玩家对象 " + killed + " 个");
                 }
+                catch (Exception e) { ReplayLog.Warn("replay: 清理残留玩家失败 " + e.Message); }
 
                 ReplayBridge.SetType(Net.NetType.Client);
                 ReplayBridge.SetTransport(new ReplayTransport());
@@ -249,6 +361,7 @@ namespace Together.Replay
             }
             catch { }
 
+            ReplayMode.ScheduleDump(3f);
             ReplayLog.Info("replay: 开始播放 " + path + " 时长 " + (_reader.DurationMs / 1000)
                 + "s  格式 " + _reader.FormatText + "  关键帧 " + _reader.Keyframes.Count);
             return true;
@@ -285,6 +398,27 @@ namespace Together.Replay
             catch (Exception e) { ReplayLog.Warn("replay: 版本检查失败 " + e.Message); }
         }
 
+        /// <summary>meta 里的 mod/game/les 版本和当前不一致时返回 true，并给出差异说明。</summary>
+        static bool VersionMismatch(out string why)
+        {
+            why = null;
+            try
+            {
+                var d = new System.Collections.Generic.List<string>();
+                string rMod = Meta("mod"), rGame = Meta("game"), rLes = Meta("les");
+                if (!string.IsNullOrEmpty(rMod) && rMod != ReplayVersion.ModVersion)
+                    d.Add("mod " + rMod + " -> " + ReplayVersion.ModVersion);
+                if (!string.IsNullOrEmpty(rGame) && rGame != ReplayVersion.GameVersion)
+                    d.Add("game " + rGame + " -> " + ReplayVersion.GameVersion);
+                if (!string.IsNullOrEmpty(rLes) && rLes != ReplayVersion.LesVersion)
+                    d.Add("les " + rLes + " -> " + ReplayVersion.LesVersion);
+                if (d.Count == 0) return false;
+                why = string.Join(", ", d);
+                return true;
+            }
+            catch { return false; }
+        }
+
         static string Meta(string key)
         {
             string v;
@@ -297,7 +431,8 @@ namespace Together.Replay
         /// <summary>开局扫一遍文件，把背景墙装饰（Fx 19）存成状态——它不按时间事件重放。</summary>
         static void ScanWallholes()
         {
-            _lastWallholes = null;
+            _wallholesByBiome.Clear();
+            _climbByBiome.Clear();
             if (_reader == null) return;
             try
             {
@@ -305,14 +440,31 @@ namespace Together.Replay
                 int budget = 200000;
                 while (budget-- > 0 && _reader.TryRead(out var r))
                 {
-                    if (r.Kind == ReplayKind.Fx && r.Length > 5 && r.Data != null && (r.Data[0] == 24 || r.Data[0] == 19))
+                    if (r.Kind == ReplayKind.Fx && r.Length > 5 && r.Data != null)
                     {
-                        _lastWallholes = r.Data;
-                        ReplayLog.Info("replay: 预读到背景墙装饰（t=" + (r.TimeMs / 1000) + "s，"
-                            + BitConverter.ToUInt16(r.Data, 1) + " 个）");
-                        break;
+                        // 状态类记录：开局扫一遍直接存下来，不依赖时间轴投递（投递路径上实测会丢）
+                        if (r.Data[0] == 24 || r.Data[0] == 19)
+                        {
+                            int b = BitConverter.ToUInt16(r.Data, 3);
+                            if (!_wallholesByBiome.ContainsKey(b))
+                            {
+                                _wallholesByBiome[b] = r.Data;
+                                ReplayLog.Info("replay: 预读到背景墙装饰（层 " + b + "，t=" + (r.TimeMs / 1000) + "s，"
+                                    + BitConverter.ToUInt16(r.Data, 1) + " 个）");
+                            }
+                        }
+                        else if (r.Data[0] == 30)
+                        {
+                            int b = BitConverter.ToInt16(r.Data, 3);
+                            if (!_climbByBiome.ContainsKey(b))
+                            {
+                                _climbByBiome[b] = r.Data;
+                                ReplayLog.Info("replay: 预读到攀爬实体（层 " + b + "，t=" + (r.TimeMs / 1000) + "s，"
+                                    + BitConverter.ToUInt16(r.Data, 1) + " 条）");
+                            }
+                        }
                     }
-                    if (r.TimeMs > 120000) break;
+                    if (r.TimeMs > 900000) break;   // 换层后的墙洞/绳子可能在很后面，别再 120 秒截断
                 }
             }
             catch { }
@@ -325,15 +477,28 @@ namespace Together.Replay
             try
             {
                 _reader.Restart();
-                int budget = 200000;   // 引导一定在最前面；扫不到就是真没有
+
+                // 扫描窗口：默认 30 秒，但如果录制是在"还没开局"的时候就开始的，
+                // 开局公告要等开局才发（本机实测一份是 t=97.8s），必须按 gamestart_ms 放宽。
+                // 之前写死 30 秒，导致这类"先挂机后开局"的录像被误判成"没有引导"。
+                long window = 30000;
+                string gs;
+                if (_reader.Meta.TryGetValue("gamestart_ms", out gs) && long.TryParse(gs, out long gmv) && gmv > 0)
+                    window = Math.Max(window, gmv + 15000);
+
+                int budget = 2000000;
                 while (budget-- > 0 && _reader.TryRead(out var r))
                 {
-                    if (r.TimeMs > 30000) return false;   // 开局公告/种子不会晚于 30 秒，别白扫整份文件
+                    if (r.TimeMs > window) break;
                     if (r.Kind != ReplayKind.Broadcast && r.Kind != ReplayKind.Unicast) continue;
                     if (r.Length <= 0 || r.Data == null) continue;
                     byte id = r.Data[0];
                     if (id == (byte)NetmsgId.StartGameAnnouncement || id == (byte)NetmsgId.GenerateWorld_SeedAnnounce)
+                    {
+                        ReplayLog.Info("replay: 引导记录在 t=" + (r.TimeMs / 1000.0).ToString("0.0") + "s（扫描窗口 "
+                            + (window / 1000) + "s）");
                         return true;
+                    }
                 }
             }
             catch { }
@@ -375,12 +540,45 @@ namespace Together.Replay
             catch { return 0; }
         }
 
-        static byte[] _lastWallholes;
+        // 按层（biomeDepth）分别保存：换层后要用对应层的那份，取"最后一条"会把第 0 层的墙洞/绳子带到深层
+        static readonly Dictionary<int, byte[]> _wallholesByBiome = new Dictionary<int, byte[]>();
+        static readonly Dictionary<int, byte[]> _climbByBiome = new Dictionary<int, byte[]>();
+        static bool _scanOnlyClimb;
+        static int _climbLogs;
+        static int _customFxLogs;
+        static int _byte30Logs;
+
+        /// <summary>换层/世界重建后按当前层重放攀爬实体。</summary>
+        public static void ReapplyClimbablesForCurrentBiome()
+        {
+            try
+            {
+                var w = WorldGeneration.world;
+                int cur = w != null ? w.biomeDepth : -1;
+                byte[] cd;
+                if (cur >= 0 && (cd = ReplayLayerScan.ClimbablesFor(cur)) != null)
+                    ReplayClimbablesApply.Apply(cd);
+            }
+            catch { }
+        }
 
         /// <summary>世界（重）建好后补一次背景墙装饰：它是状态，不是事件。</summary>
         public static void ReapplyWallholes()
         {
-            if (_lastWallholes != null) ReplayWallholesApply.Apply(_lastWallholes);
+            try
+            {
+                var w = WorldGeneration.world;
+                int cur = w != null ? w.biomeDepth : -1;
+                byte[] data;
+                if (cur >= 0 && (data = ReplayLayerScan.WallholesFor(cur)) != null)
+                {
+                    ReplayWallholesApply.Apply(data);
+                    return;
+                }
+                // 当前层没有墙洞记录：清掉上一层留下的（避免第 0 层的洞铺到深层）
+                ReplayWallholesApply.Apply(null);
+            }
+            catch { }
         }
 
         public static void Stop(string reason)
@@ -390,6 +588,7 @@ namespace Together.Replay
             ReplayMode.Exit();
             try { _reader?.Dispose(); } catch { }
             _reader = null;
+            try { ReplayLayerScan.Stop(); } catch { }
             _hasPending = false;
             try { ReplayMusic.Clear(); } catch { }
             ReplayLog.Info("replay: 停止 (" + reason + ")");
@@ -400,6 +599,23 @@ namespace Together.Replay
         static bool _restartPending;
         static float _restartNotBefore;
         static uint _restartTargetMs;
+        static float _seekRequestedAt;
+        static float _lastSceneLoadedAt = -1f;
+        static bool _sceneHooked;
+
+        static void HookSceneLoaded()
+        {
+            if (_sceneHooked) return;
+            _sceneHooked = true;
+            try
+            {
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += (s, m) =>
+                {
+                    _lastSceneLoadedAt = Time.realtimeSinceStartup;
+                };
+            }
+            catch (Exception e) { ReplayLog.Warn("replay: 挂 sceneLoaded 失败 " + e.Message); }
+        }
 
 
         /// <summary>关键引导消息（StartGameAnnouncement / 世界种子）是否已经投递过。</summary>
@@ -411,6 +627,15 @@ namespace Together.Replay
 
         static bool _waitingForWorld;
         static float _waitStarted;
+
+        // 引导后先只投递“地形相关”记录（种子/区块/生成事件），其它记录排队，
+        // 等第一批地形铺好再按顺序补发——避免“地形还没生成就开播”。
+        static readonly System.Collections.Generic.List<ReplayRecord> _terrainHoldQueue =
+            new System.Collections.Generic.List<ReplayRecord>();
+        static bool _terrainReady;
+        static float _terrainHoldAt;
+        static bool _wasTerrainHold;
+        static float _nextHealthCheck;
 
         /// <summary>引导消息投递完后，等客户端真正建出世界再继续，避免开头消息打进空场景。</summary>
         static bool _gateUsed;   // 只在开局等待一次；换层时的种子公告不能再拦
@@ -443,6 +668,144 @@ namespace Together.Replay
                 return false;
             }
             return true;   // 继续等，不推进时钟
+        }
+
+        /// <summary>只投递地形/生成相关记录，其它记录排队；地形铺好（或超时）后放行。</summary>
+        static void DrainTerrainUntilReady()
+        {
+            if (_terrainHoldAt <= 0f) _terrainHoldAt = Time.realtimeSinceStartup;
+
+            // 生成状态机也要推进，否则缓冲批次永远等不到“生成结束”
+            try { ReplayGenState.Tick(); } catch { }
+
+            // 只处理"开局附近"这一小段（8 秒窗口），绝不能让地形块把时钟带到录像尾部——
+            // 录像里整段都有区块快照，无限制地读会把整段直接跳完。
+            float limit = (float)(_clockMs + 20000.0);   // 开局全量地形记录跨度约 8~14 秒，留 20 秒
+
+            int budget = 400;
+            // 时间片：这里以前一帧最多投递 400 条（地形+生成记录），实测单帧 150~220ms，
+            // 表现就是开局阶段每隔一会儿卡一大下。摊到多帧。
+            float __drainStart = Time.realtimeSinceStartup;
+            while (budget-- > 0)
+            {
+                if ((Time.realtimeSinceStartup - __drainStart) * 1000f > Mathf.Max(2f, ReplayPlugin.DispatchSliceMs)) break;
+                if (!_hasPending)
+                {
+                    if (!_reader.TryRead(out _pending)) { MarkTerrainReady(); return; }
+                    _hasPending = true;
+                }
+
+                var rec = _pending;
+                if (rec.TimeMs > limit) { MarkTerrainReady(); return; }   // 超出窗口：交给正常播放
+                bool terrainish = rec.Kind == ReplayKind.Chunk
+                    || (rec.Kind == ReplayKind.Fx && rec.Length >= 6 && rec.Data[0] == 29)
+                    || (((rec.Kind == ReplayKind.Broadcast || rec.Kind == ReplayKind.Unicast) && rec.Length > 0)
+                        && (rec.Data[0] == (byte)NetmsgId.GenerateWorld_SeedAnnounce
+                            || rec.Data[0] == (byte)NetmsgId.CLIENT_Announce_RegenerateWorld
+                            || rec.Data[0] == (byte)NetmsgId.CLIENT_Announce_LayerModifier
+                            || rec.Data[0] == (byte)NetmsgId.StartGameAnnouncement));
+
+                _hasPending = false;
+                // 世界还没实例化时喂区块会被客户端丢弃（receiver 直接 return），先排队
+                if (rec.Kind == ReplayKind.Chunk && !WorldReadyForChunks())
+                {
+                    var copy0 = new byte[rec.Length];
+                    Array.Copy(rec.Data, copy0, rec.Length);
+                    rec.Data = copy0;
+                    _terrainHoldQueue.Add(rec);
+                    continue;
+                }
+                if (terrainish)
+                {
+                    if (rec.Kind == ReplayKind.Chunk) DispatchedChunks++;
+                    Dispatch(rec);   // 注意：不推进时钟，否则会被区块快照带到未来
+                }
+                else
+                {
+                    var copy = new byte[rec.Length];
+                    Array.Copy(rec.Data, copy, rec.Length);
+                    rec.Data = copy;
+                    _terrainHoldQueue.Add(rec);
+                }
+
+                if (DispatchedChunks > 0 && !ReplayGenState.Generating && ReplayGenState.PendingCount == 0)
+                {
+                    MarkTerrainReady();
+                    return;
+                }
+                if (Time.realtimeSinceStartup - _terrainHoldAt > 20f)
+                {
+                    ReplayLog.Warn("replay: 等地形超时 20s，先继续播放（队列 " + _terrainHoldQueue.Count + " 条）");
+                    MarkTerrainReady();
+                    return;
+                }
+            }
+        }
+
+        static bool WorldReadyForChunks()
+        {
+            try
+            {
+                var w = Together.WorldChunkSync.world;
+                if (w == null) return false;
+                return !Together.WorldChunkSync.instantiatingWorld;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>抽 64 个点看世界方块非零率；用于发现“区块全被丢弃/世界被清空”。</summary>
+        public static int WorldSampleNonZeroPublic => WorldSampleNonZero();
+
+        static int WorldSampleNonZero()
+        {
+            try
+            {
+                var wb = Together.WorldChunkSync.worldBlocks;
+                if (wb == null) return 0;
+                int wx = wb.GetLength(0), wy = wb.GetLength(1);
+                int nz = 0;
+                for (int i = 0; i < 8; i++)
+                for (int j = 0; j < 8; j++)
+                    if (wb[(i * wx / 8) + wx / 16, (j * wy / 8) + wy / 16] != 0) nz++;
+                return nz;
+            }
+            catch { return 0; }
+        }
+
+        public static bool TerrainReadyPublic => !ReplayGenState.Enabled || _terrainReady;
+
+        static void MarkTerrainReady()
+        {
+            if (_terrainReady) return;
+            _terrainReady = true;
+            ReplayLog.Info("replay: 地形就绪，开始播放（排队记录 " + _terrainHoldQueue.Count + " 条）");
+            // 攀爬实体是按“状态”预读出来的，这里先放一次；补跑摆完后再校正一次。
+            try
+            {
+                var w = WorldGeneration.world;
+                int cur = w != null ? w.biomeDepth : -1;
+                byte[] cd;
+                if (cur >= 0 && (cd = ReplayLayerScan.ClimbablesFor(cur)) != null) ReplayClimbablesApply.Apply(cd);
+            }
+            catch { }
+        }
+
+        /// <summary>排队记录按时间顺序等时钟赶上再补发；队列没清空之前不读新记录，保证顺序。</summary>
+        static bool TryDispatchQueued()
+        {
+            if (_terrainHoldQueue.Count == 0) return false;
+            float __qs = Time.realtimeSinceStartup;
+            int n = 0;
+            while (_terrainHoldQueue.Count > 0 && _terrainHoldQueue[0].TimeMs <= _clockMs && n < 300)
+            {
+                if ((Time.realtimeSinceStartup - __qs) * 1000f > Mathf.Max(1f, ReplayPlugin.DispatchSliceMs)) break;
+                var rec = _terrainHoldQueue[0];
+                _terrainHoldQueue.RemoveAt(0);
+                if (rec.Kind == ReplayKind.Chunk) DispatchedChunks++;
+                Dispatch(rec);
+                n++;
+            }
+            return _terrainHoldQueue.Count > 0;   // 还没清完
         }
 
         static bool _playerIdApplied;
@@ -482,7 +845,30 @@ namespace Together.Replay
             catch { }
         }
 
+        static string _pumpPath = "normal";
+
         public static void Tick()
+        {
+            try { ReplayLayerScan.Tick(); } catch { }
+            float __t0 = Time.realtimeSinceStartup;
+            _pumpPath = "normal";
+            try { TickBody(); }
+            finally
+            {
+                try
+                {
+                    float ms = (Time.realtimeSinceStartup - __t0) * 1000f;
+                    if (ms > 30f)
+                        ReplayLog.Warn("pump: Tick " + ms.ToString("0") + "ms path=" + _pumpPath
+                            + " paused=" + IsPaused + " cq=" + _chunkQueue.Count
+                            + " rs=" + (_chunkResend != null ? _chunkResend.Count : 0)
+                            + " th=" + _terrainHoldQueue.Count);
+                }
+                catch { }
+            }
+        }
+
+        static void TickBody()
         {
             ReplayTracer.Tick();
             SyncGunPose();     // 过期弹道线即使回放结束也要清掉
@@ -501,12 +887,70 @@ namespace Together.Replay
                 }
                 catch { }
             }
+            _ptMusic = Time.realtimeSinceStartup;
 
-            if (!IsActive || _reader == null) return;
+            if (!IsActive || _reader == null) { _pumpPath = "inactive"; return; }
+            _pt0 = Time.realtimeSinceStartup;
             EnsurePlayerId();
 
+            // 地形数组一旦被重建（换层 / 晚加入的玩家触发 world clear），把缓存里的块整体重放一遍；
+            // 否则已经消费掉的地形记录不会再来，画面就是空的。
+            try
+            {
+                var wb = Together.WorldChunkSync.worldBlocks;
+                if (!ReferenceEquals(wb, _chunkWorldRef))
+                {
+                    _chunkWorldRef = wb;
+                    if (_chunkCache.Count > 0)
+                    {
+                        BuildResendQueue();
+                        if (_chunkResendLogs++ < 8)
+                            ReplayLog.Info("replay: 地形数组被重建，重放 " + (_chunkResend != null ? _chunkResend.Count : 0) + " 个区块");
+                    }
+                }
+
+                // 客户端在一局里又跑了一次世界生成（模组 join / 换层的本地生成，worldgenParams=null
+                // 会用别的种子生成另一张图），生成结束的瞬间把本地图覆盖回来。
+                bool genNow = false;
+                try { var w3 = WorldGeneration.world; genNow = w3 != null && w3.generatingWorld; } catch { }
+                if (_wasGenerating && !genNow && (_chunkResend == null || _chunkResend.Count == 0)
+                    && Time.unscaledTime >= _nextChunkResend)
+                {
+                    _nextChunkResend = Time.unscaledTime + 5f;   // 一次补写 1024 块要摊开，别连着触发
+                    BuildResendQueue();
+                    if (_chunkResendLogs++ < 8)
+                        ReplayLog.Info("replay: 世界重新生成结束，补写地形 " + (_chunkResend != null ? _chunkResend.Count : 0) + " 个区块");
+                }
+                _wasGenerating = genNow;
+
+                if (_chunkResend != null && _chunkResend.Count > 0 && !_seeking)
+                {
+                    int n = 0;
+                    while (_chunkResend.Count > 0 && n < 16)
+                    {
+                        var d = _chunkResend.Dequeue();
+                        try { ReplayBridge.InvokeClientMessage((knetid)(ushort)Net.SERVER_CLIENTID, new NetDataReader(d)); } catch { }
+                        n++;
+                    }
+                }
+            }
+            catch { }
+
             // 快进期间不要等世界：世界正是靠快进投递的记录建出来的
-            if (!_seeking && WorldGate()) return;
+            if (!_seeking && WorldGate()) { _pumpPath = "world-gate"; return; }
+
+            // 开局一次性把初始地形写完再开始播（只做一次，不涉及换层）：
+            // 否则 2048 条区块记录会在前 20 秒里边播边覆盖，看起来像"区块被替换"。
+            // 换层开始时重置“预灌计时”，否则会沿用开局的时间直接超时
+            if (ReplayGenState.TerrainHold && !_wasTerrainHold) _terrainHoldAt = 0f;
+            _wasTerrainHold = ReplayGenState.TerrainHold;
+
+            if (!_seeking && BootstrapDone && ReplayGenState.Enabled && (!_terrainReady || ReplayGenState.TerrainHold))
+            {
+                _pumpPath = "terrain-hold";
+                DrainTerrainUntilReady();
+                return;
+            }
 
             // 静默快进：从关键帧一路灌到目标时间（不按真实时间等）
             if (_seeking)
@@ -541,17 +985,33 @@ namespace Together.Replay
                 return;
             }
             // 卡顿采集
-            int chunkQueueBudget = MaxChunksPerFrame;
+            // 地形没铺完就冻结时钟：液体/实体记录先不投递，否则"地形还没好，液体先流走"、轴也会乱。
+            // 生成状态机负责缓冲区块；v7.7 不再冻结时钟——开局生成要等种子公告，
+            // 冻结时钟会把种子挡在外面（实测卡死在 clock=5.3s）。
+            try { ReplayGenState.Tick(); } catch { }
+            bool terrainHold = !ReplayGenState.Enabled && ReplayPlugin.FreezeUntilTerrain && _chunkQueue.Count > 0;
+            if (!terrainHold && !_seeking) terrainHold = InitialLoadHold();
+            int chunkQueueBudget = terrainHold ? 100000 : MaxChunksPerFrame;
             float tickStart = Time.realtimeSinceStartup;
             int nLes = 0, nBc = 0, nChunk = 0, nOther = 0;
 
             // 节奏按"真实毫秒"走：TPS 波动被原样还原（录的时候卡了 5 秒，回放也卡 5 秒）。
             // tick 只用来定位、显示与跳转。
-            if (!IsPaused)
+            if (!IsPaused && !terrainHold)
             {
                 double dt = Time.unscaledDeltaTime;
                 _clockMs += dt * 1000.0 * Speed;
                 _clockTicks += dt * Math.Max(1, _reader.TickRate) * Speed;
+            }
+
+            if (terrainHold && Time.realtimeSinceStartup > _terrainHoldLogAt)
+            {
+                _terrainHoldLogAt = Time.realtimeSinceStartup + 2f;
+                ReplayLog.Info("replay: 冻结等待地形，积压 " + _chunkQueue.Count
+                    + " 块，补写=" + (_chunkResend != null ? _chunkResend.Count : -1)
+                    + "，gen=" + (WorldGeneration.world != null && WorldGeneration.world.generatingWorld)
+                    + "，就绪=" + _terrainReady
+                    + "（clock=" + (_clockMs / 1000).ToString("0.0") + "s）");
             }
 
             // 先补做上一帧积压的地形块
@@ -561,14 +1021,81 @@ namespace Together.Replay
                 ReplayLog.Warn("chunk: 积压 " + _chunkQueue.Count + " 块，按时间片写入");
             }
 
+            _ptPrep = Time.realtimeSinceStartup;
             float chunkSliceStart = Time.realtimeSinceStartup;
+            // 冻结等待期间不设块数上限，只用时间片兜底（16ms/帧），让地形尽快铺完；
+            // 正常播放时才维持 4ms/48 块，避免地形块挤占实体更新。
+            float chunkSliceMs = terrainHold ? 8f : 2f;
+
+            // 加载顺序：出生点/目标所在的区块先写，由近到远；否则整图乱序出现，
+            // 镜头要盯着没铺的地等（用户 2026-12-01 反馈）。
+            int focusCx = 16, focusCy = 16;
+            try
+            {
+                var fw = LoadFocus();
+                var w3 = WorldGeneration.world;
+                if (w3 != null)
+                {
+                    var fb = w3.WorldToBlockPos(fw);
+                    focusCx = Mathf.Clamp(fb.x / 32, 0, 31);
+                    focusCy = Mathf.Clamp(fb.y / 32, 0, 31);
+                }
+            }
+            catch { }
+
             while (_chunkQueue.Count > 0 && chunkQueueBudget-- > 0)
             {
-                if ((Time.realtimeSinceStartup - chunkSliceStart) * 1000f > 4f) break;   // 每帧最多 4ms
-                _pending = _chunkQueue[0];
-                _chunkQueue.RemoveAt(0);
+                if ((Time.realtimeSinceStartup - chunkSliceStart) * 1000f > chunkSliceMs) break;
+                int pickIdx = 0;
+                if (_chunkQueue.Count > 8) pickIdx = NearestChunkIndex(focusCx, focusCy);
+                _pending = _chunkQueue[pickIdx];
+                _chunkQueue.RemoveAt(pickIdx);
                 Dispatch(_pending);
             }
+
+            _ptChunkQ = Time.realtimeSinceStartup;
+            // 地形健康检查：区块可能在世界实例化之前被丢弃/被世界清理清掉。
+            // 采样到整张图为空就按缓存重发当前批次的块（限频 2 秒）。
+            if (!ReplayPlugin.SkipPeriodicTicks && _terrainReady && Time.unscaledTime >= _nextHealthCheck)
+            {
+                _nextHealthCheck = Time.unscaledTime + 2f;
+                // 不再只在“全空”时补：只铺了一部分（<48/64）也要补，否则会永远停在半成品。
+                int nz = WorldSampleNonZero();
+                // 冷却：采样判空可能是假阳性（worldBlocks 与可见地形不是同一份数据），
+                // 之前每 2 秒就把 1014 个区块全部重发一次 → 单帧 100ms+ 的卡顿。
+                bool cooled = Time.unscaledTime - _lastFullResendAt > 20f;
+                if (nz == 0 && cooled && _chunkCache.Count > 0
+                    && (_chunkResend == null || _chunkResend.Count == 0))
+                {
+                    _lastFullResendAt = Time.unscaledTime;
+                    if (nz > 0) ReplayLog.Warn("replay: 地形不完整 " + nz + "/64，补写全部缓存区块");
+                    // 地形整张为空：不管 epoch 匹配不匹配，把所有缓存的块都重发一遍
+                    BuildResendQueue(true);
+                    ReplayLog.Warn("replay: 地形为空，重发全部缓存 " + (_chunkResend != null ? _chunkResend.Count : 0) + " 块"
+                        + "（缓存 " + _chunkCache.Count + "，epoch " + ReplayGenState.Epoch + "）");
+                }
+            }
+            _ptHealth = Time.realtimeSinceStartup;
+            // 重发队列也要推进，否则“地形为空 → 重发”后会卡在排队记录上
+            if (_chunkResend != null && _chunkResend.Count > 0)
+            {
+                int rn = 0;
+                float resendStart = Time.realtimeSinceStartup;
+                while (_chunkResend.Count > 0 && rn < 16)
+                {
+                    if ((Time.realtimeSinceStartup - resendStart) * 1000f > 4f) break;
+                    var d = _chunkResend.Dequeue();
+                    try { ReplayBridge.InvokeClientMessage((knetid)(ushort)Net.SERVER_CLIENTID, new NetDataReader(d)); } catch { }
+                    rn++;
+                }
+                if (_chunkResend.Count == 0) { ReapplyBlockOverlay(); BackfillDone++; }
+            }
+
+            _ptResend = Time.realtimeSinceStartup;
+            if (_terrainReady && TryDispatchQueued()) { _pumpPath = "drained-queued"; return; }   // 排队记录还没放完，先别读新记录
+
+            // 地形还积压：这一帧就到此为止，别让液体/实体记录跑到地形前面
+            if (terrainHold && _chunkQueue.Count > 0) { _pumpPath = "terrain-queue"; return; }
 
             // 空转检测：长时间没有记录可投递时，打印时间轴位置
             if (_lastDispatchWall > 0f && Time.realtimeSinceStartup - _lastDispatchWall > 1.5f)
@@ -602,14 +1129,19 @@ namespace Together.Replay
 
             int budget = MaxDispatchPerFrame;
             int chunkBudget = MaxChunksPerFrame;
+            // 时间片：录像里模组是每 2 秒发一批消息，回放时这一批会在同一帧全部到期，
+            // 单帧投递 100ms+（Net.DoUpdate 里实测 90~118ms）。按时间片摊到多帧。
+            float dispatchStart = Time.realtimeSinceStartup;
+            float sliceMs = Mathf.Max(1f, ReplayPlugin.DispatchSliceMs);
             while (budget-- > 0)
             {
+                if ((Time.realtimeSinceStartup - dispatchStart) * 1000f > sliceMs) { _pumpPath = "dispatch-slice"; return; }
                 if (!_hasPending)
                 {
                     if (!_reader.TryRead(out _pending)) { IsActive = false; ReplayLog.Info("replay: 播放结束"); return; }
                     _hasPending = true;
                 }
-                if (_pending.TimeMs > _clockMs) return;
+                if (_pending.TimeMs > _clockMs) { _pumpPath = "clock-wait"; return; }
 
                 // 地形块不能堵住实体更新：超预算的先存起来，稍后补
                 if (_pending.Kind == ReplayKind.Chunk && chunkBudget-- <= 0)
@@ -637,11 +1169,293 @@ namespace Together.Replay
                 }
                 _hasPending = false;
             }
+
+            try
+            {
+                float total = (Time.realtimeSinceStartup - _pt0) * 1000f;
+                if (total > 30f)
+                {
+                    ReplayLog.Warn("pump: Tick " + total.ToString("0") + "ms"
+                        + " music=" + ((_ptMusic - _pt0) * 1000f).ToString("0.0")
+                        + " prep=" + ((_ptPrep - _ptMusic) * 1000f).ToString("0.0")
+                        + " chunkQ=" + ((_ptChunkQ - _ptPrep) * 1000f).ToString("0.0")
+                        + " health=" + ((_ptHealth - _ptChunkQ) * 1000f).ToString("0.0")
+                        + " resend=" + ((_ptResend - _ptHealth) * 1000f).ToString("0.0")
+                        + " dispatch=" + ((Time.realtimeSinceStartup - _ptResend) * 1000f).ToString("0.0")
+                        + " cq=" + _chunkQueue.Count + " rs=" + (_chunkResend != null ? _chunkResend.Count : 0));
+                }
+            }
+            catch { }
+        }
+
+        // 地形块缓存：换层/晚加入的玩家触发的"world clear"会把已经写好的地形清空，
+        // 而录像里的块记录已经消费掉了 → 地形一直空着。这里按 (cx,cy) 留一份，
+        // 检测到 worldBlocks 被换新数组时整体重放一遍。
+        static readonly System.Collections.Generic.Dictionary<int, byte[]> _chunkCache =
+            new System.Collections.Generic.Dictionary<int, byte[]>();
+        static object _chunkWorldRef;
+        static bool _wasGenerating;
+        static float _nextChunkResend;
+        static System.Collections.Generic.Queue<byte[]> _chunkResend;
+        static int _chunkResendLogs;
+        static float _lastFullResendAt;
+        static float _pt0, _ptMusic, _ptPrep, _ptChunkQ, _ptHealth, _ptResend;
+
+        static readonly System.Collections.Generic.Dictionary<long, ushort> _blockOverlay =
+            new System.Collections.Generic.Dictionary<long, ushort>();
+        static bool _overlayDirty;
+
+        /// <summary>把 SetBlock 消息里的 [x short][y short][block ushort] 记进覆盖表。</summary>
+        static void RememberBlockChanges(byte[] d, int len)
+        {
+            int off = 1;
+            while (off + 6 <= len)
+            {
+                short x = BitConverter.ToInt16(d, off);
+                short y = BitConverter.ToInt16(d, off + 2);
+                ushort block = BitConverter.ToUInt16(d, off + 4);
+                off += 6;
+                long key = ((long)(uint)(ushort)x << 16) | (uint)(ushort)y;
+                _blockOverlay[key] = block;
+                _overlayDirty = true;
+            }
+            if (_blockOverlay.Count > 60000) _blockOverlay.Clear();   // 防御：异常数据不要撑爆
+        }
+
+        /// <summary>区块补写完成后，把被挖掉/改过的方块重新写回去。</summary>
+        static void ReapplyBlockOverlay()
+        {
+            if (!_overlayDirty || _blockOverlay.Count == 0) return;
+            _overlayDirty = false;
+            try
+            {
+                var w = WorldGeneration.world;
+                if (w == null || !w.worldExists) return;
+                var touched = new System.Collections.Generic.HashSet<Vector2Int>();
+                foreach (var kv in _blockOverlay)
+                {
+                    int x = (short)((kv.Key >> 16) & 0xFFFF);
+                    int y = (short)(kv.Key & 0xFFFF);
+                    var pos = new Vector2Int(x, y);
+                    var chunk = pos / WorldGeneration.CHUNKSIZE;
+                    w.SetBlockNoUpdate(pos, kv.Value);
+                    if (touched.Add(chunk)) w.UpdateChunk(chunk);
+                }
+            }
+            catch (Exception e) { ReplayLog.Warn("replay: 重盖方块改动失败 " + e.Message); }
+        }
+
+        static byte[] _lastSpawnPacket;
+        static int _lastSpawnPacketLen;
+
+        /// <summary>把录像里最后一次 spawn 包再投一次（客户端在等 spawn 时用）。</summary>
+        public static bool TryRedeliverSpawnPacket()
+        {
+            if (_lastSpawnPacket == null || _lastSpawnPacketLen <= 0) return false;
+            try
+            {
+                var copy = new byte[_lastSpawnPacketLen];
+                Array.Copy(_lastSpawnPacket, copy, _lastSpawnPacketLen);
+                ReplayBridge.InvokeClientMessage((knetid)(ushort)Net.SERVER_CLIENTID, new NetDataReader(copy));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static void RememberChunk(ReplayRecord rec)
+        {
+            if (rec.Length <= 3) return;
+            int keyLayer;
+            if (ReplayGenState.Enabled) keyLayer = ReplayGenState.Epoch & 0xFF;
+            else
+            {
+                try { var w = WorldGeneration.world; keyLayer = w != null ? (w.biomeDepth & 0xFF) : 0; }
+                catch { keyLayer = 0; }
+            }
+            int key = (keyLayer << 16) | rec.Data[1] | (rec.Data[2] << 8);
+            var copy = new byte[rec.Length];
+            Array.Copy(rec.Data, copy, rec.Length);
+            _chunkCache[key] = copy;
+        }
+
+        // ---- 加载优先级：出生点（地图水平正中、靠顶部的地表）先铺；锁定观战目标后跟着目标 ----
+        public static bool FocusFromTarget;
+        static Vector2 _focusWorld = new Vector2(0f, 400f);
+
+        /// <summary>锁定/切换观战目标时调用：之后的地形补写以它为中心由近到远。</summary>
+        public static void NoteFocus(Vector2 w)
+        {
+            _focusWorld = w;
+            FocusFromTarget = true;
+        }
+
+        // ---- 开局加载闸门：地形没真正铺出来之前不推进时钟，避免“人在空地上走” ----
+        public static bool InitialLoadDone { get; private set; }
+
+        /// <summary>地形补写（整批）完成的次数。用来判断“图真的铺完了”，而不是只看闸门放开。</summary>
+        public static int BackfillDone { get; private set; }
+
+        /// <summary>地形是否已经安定：生成停了、补写队列空了、区块队列也空了。</summary>
+        public static bool TerrainSettled
+        {
+            get
+            {
+                bool gen = false;
+                try { var w = WorldGeneration.world; gen = w != null && w.generatingWorld; } catch { }
+                return !gen && (_chunkResend == null || _chunkResend.Count == 0) && _chunkQueue.Count == 0;
+            }
+        }
+        static float _initialIdleAt;
+        static float _initialHoldStart;
+
+        /// <summary>true = 还该冻着时钟（世界在生成 / 补写积压 / 区块队列没排空 / 地形还没就绪）。</summary>
+        public static bool InitialLoadHold()
+        {
+            if (InitialLoadDone) return false;
+            float now = Time.realtimeSinceStartup;
+            if (_initialHoldStart <= 0f) _initialHoldStart = now;
+            // 硬上限：最多冻 20 秒。补写队列可能被反复重建（世界数组引用变了就会重建），
+            // 拿“队列非空”当永久条件会死锁——实测卡在 clock=5.1s（2026-12-01 22:2x）。
+            if (now - _initialHoldStart > 20f)
+            {
+                InitialLoadDone = true;
+                ReplayLog.Warn("replay: 开局冻结超过 20s，强制放行（gen=" + (WorldGeneration.world != null && WorldGeneration.world.generatingWorld)
+                    + " resend=" + (_chunkResend != null ? _chunkResend.Count : -1) + " queue=" + _chunkQueue.Count + "）");
+                return false;
+            }
+            bool gen = false;
+            try { var w = WorldGeneration.world; gen = w != null && w.generatingWorld; } catch { }
+            bool pending = gen
+                || (_chunkResend != null && _chunkResend.Count > 32)
+                || _chunkQueue.Count > 16
+                // 只有生成状态机启用时 _terrainReady 才有意义；否则它永远 false（旧文件不走那条路径），
+                // 拿它当条件会一直冻着（实测卡在 clock=5.1s）。
+                || (ReplayGenState.Enabled && !_terrainReady);
+            if (pending)
+            {
+                _initialIdleAt = 0f;
+                return true;
+            }
+            if (_initialIdleAt <= 0f) { _initialIdleAt = Time.realtimeSinceStartup; return true; }
+            if (Time.realtimeSinceStartup - _initialIdleAt > 1.5f)
+            {
+                InitialLoadDone = true;
+                ReplayLog.Info("replay: 开局地形已铺完，开始推进时钟");
+            }
+            return !InitialLoadDone;
+        }
+
+        /// <summary>当前焦点：有目标用目标，否则用出生点（world 的 width/2、靠近顶部）。</summary>
+        public static Vector2 LoadFocus()
+        {
+            if (FocusFromTarget) return _focusWorld;
+            try
+            {
+                var w = WorldGeneration.world;
+                if (w != null && w.worldExists)
+                {
+                    var bp = new Vector2Int((int)w.width / 2, Math.Max(0, (int)w.height - 40));
+                    return w.BlockToWorldPos(bp);
+                }
+            }
+            catch { }
+            return new Vector2(0f, 400f);
+        }
+
+        static void BuildResendQueue(bool allEpochs = false)
+        {
+            int curLayer = 0;
+            try { var w = WorldGeneration.world; if (w != null) curLayer = w.biomeDepth; } catch { }
+            _chunkResend = new System.Collections.Generic.Queue<byte[]>();
+
+            ushort[,] wb = null;
+            try { wb = Together.WorldChunkSync.worldBlocks; } catch { }
+
+            // 只补“当前层/当前批次”的区块。之前允许 allEpochs 时会把别的层的区块也写进来，
+            // 表现为“凭空出现一栋原来没有的建筑/一片新地形”。
+            int want = ReplayGenState.Enabled ? (ReplayGenState.Epoch & 0xFF) : curLayer;
+            if (allEpochs)
+            {
+                // 兜底：当前批次没有缓存时，用缓存里最新的批次，而不是全部混着用
+                bool hasCurrent = false;
+                int newest = -1;
+                foreach (var kv in _chunkCache)
+                {
+                    int layerOf = kv.Key >> 16;
+                    if (layerOf == want) { hasCurrent = true; break; }
+                    if (layerOf > newest) newest = layerOf;
+                }
+                if (!hasCurrent && newest >= 0) want = newest;
+            }
+            // 出生点/目标所在的区块先铺，剩下的按距离由近到远；否则整张图是乱序出现的，
+            // 镜头要盯着空地等半天（用户 2026-12-01 反馈）。
+            int fcx = 16, fcy = 16;
+            try
+            {
+                var w2 = WorldGeneration.world;
+                if (w2 != null)
+                {
+                    var fw = LoadFocus();
+                    var fb = w2.WorldToBlockPos(fw);
+                    fcx = Mathf.Clamp(fb.x / 32, 0, 31);
+                    fcy = Mathf.Clamp(fb.y / 32, 0, 31);
+                }
+            }
+            catch { }
+
+            int skipped = 0;
+            var pick = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<int, byte[]>>();
+            foreach (var kv in _chunkCache)
+            {
+                if ((kv.Key >> 16) != want) continue;
+
+                // 已经铺好的区块不再重发：模组收到区块会顺带补建世界物件，
+                // 整片重发会让同一个"废弃建筑"反复生成（固定结构、每次都一模一样）。
+                int cx = kv.Key & 0xFF, cy = (kv.Key >> 8) & 0xFF;
+                if (BlockLooksFilled(wb, cx, cy)) { skipped++; continue; }
+                int d = Math.Abs(cx - fcx) + Math.Abs(cy - fcy);
+                pick.Add(new System.Collections.Generic.KeyValuePair<int, byte[]>(d, kv.Value));
+            }
+            pick.Sort((a, b) => a.Key.CompareTo(b.Key));
+            for (int i = 0; i < pick.Count; i++) _chunkResend.Enqueue(pick[i].Value);
+            if (_chunkResendLogs < 12)
+                ReplayLog.Info("replay: 地形补写按出生点排序（焦点块 " + fcx + "," + fcy + "，补 " + _chunkResend.Count + " 块"
+                    + (skipped > 0 ? "，跳过已铺好 " + skipped + " 块" : "") + "）");
+        }
+
+        /// <summary>区块里抽 8 个点看是不是已经有方块（有 = 这块地形已经在了）。</summary>
+        static bool BlockLooksFilled(ushort[,] wb, int cx, int cy)
+        {
+            if (wb == null) return false;
+            int bx = cx * 32, by = cy * 32;
+            int w = wb.GetLength(0), h = wb.GetLength(1);
+            if (bx < 0 || by < 0 || bx + 32 > w || by + 32 > h) return false;
+            int nz = 0;
+            for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 2; j++)
+                if (wb[bx + 4 + i * 7, by + 4 + j * 12] != 0) nz++;
+            return nz >= 6;
+        }
+
+        /// <summary>队列里离焦点区块最近的一条（区块记录的 payload = [msgid][cx][cy]…）。</summary>
+        static int NearestChunkIndex(int fcx, int fcy)
+        {
+            int best = 0, bestD = int.MaxValue;
+            for (int i = 0; i < _chunkQueue.Count; i++)
+            {
+                var r = _chunkQueue[i];
+                if (r.Length < 3) continue;
+                int dx = r.Data[1] - fcx, dy = r.Data[2] - fcy;
+                int d = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+                if (d < bestD) { bestD = d; best = i; if (d == 0) break; }
+            }
+            return best;
         }
 
         static readonly System.Collections.Generic.List<ReplayRecord> _chunkQueue =
             new System.Collections.Generic.List<ReplayRecord>();
         static float _chunkLogAt;
+        static float _terrainHoldLogAt;
         static float _statAt = 5f;
         static int _statLesLast, _statBcLast, _statChLast;
         static float _lastDispatchWall;
@@ -765,6 +1579,48 @@ namespace Together.Replay
         static void Dispatch(ReplayRecord rec)
         {
             if (rec.Length <= 0) return;
+
+            // 记录方块改动（SetBlock）：区块补写是“旧快照”，补写后要把这些改动重新盖回去，
+            // 否则被挖掉的方块/建筑会“原地长回来”。
+            if ((rec.Kind == ReplayKind.Broadcast || rec.Kind == ReplayKind.Unicast)
+                && rec.Length >= 7 && rec.Data[0] == (byte)NetmsgId.SetBlock)
+            {
+                try { RememberBlockChanges(rec.Data, rec.Length); } catch { }
+            }
+
+            // 缓存 spawn 位置包（CLIENT_BodyTeleportPacket）：客户端在回放里发请求时，
+            // 录像里那条回复可能早就投递过了，需要时再补发一次。
+            if ((rec.Kind == ReplayKind.Broadcast || rec.Kind == ReplayKind.Unicast)
+                && rec.Length > 0 && rec.Data[0] == (byte)NetmsgId.CLIENT_BodyTeleportPacket)
+            {
+                if (_lastSpawnPacket == null || _lastSpawnPacket.Length != rec.Length)
+                    _lastSpawnPacket = new byte[rec.Length];
+                Array.Copy(rec.Data, _lastSpawnPacket, rec.Length);
+                _lastSpawnPacketLen = rec.Length;
+            }
+
+            // 生成事件（Fx[29]）：交给状态机；生成期间到达的块先缓冲，不写世界
+            if (rec.Kind == ReplayKind.Fx && rec.Length >= 6 && rec.Data[0] == 29)
+            {
+                ReplayGenState.OnEvent(rec.Data);
+                return;
+            }
+
+            if (rec.Kind == ReplayKind.Chunk && rec.Length > 3 && ReplayGenState.ShouldBufferChunk())
+            {
+                RememberChunk(rec);
+                ReplayGenState.BufferChunk(rec.Data, rec.Length);
+                return;
+            }
+
+            // 地形块留一份（v7.7 起按生成 epoch 归组，旧文件按 biomeDepth）
+            if (rec.Kind == ReplayKind.Chunk && rec.Length > 3) RememberChunk(rec);
+
+            // 诊断：不管什么 kind，只要载荷首字节是 30 就记一条（查攀爬实体记录到底有没有到）
+            if (ReplayPlugin.Diagnostics && rec.Length > 0 && rec.Data[0] == 30 && _byte30Logs++ < 10)
+                ReplayLog.Info("replay: 载荷首字节30 kind=" + (int)rec.Kind + " len=" + rec.Length
+                    + " t=" + (rec.TimeMs / 1000f).ToString("0.0") + "s active=" + IsActive + " seek=" + _seeking);
+
             switch (rec.Kind)
             {
                 case ReplayKind.Marker:
@@ -848,6 +1704,10 @@ namespace Together.Replay
                     // 粒子类特效：payload = 名称 + 世界坐标
                     try
                     {
+                        // 诊断：25 以上的子类型是我们自己加的状态通道，先记下到底来了哪些
+                        if (ReplayPlugin.Diagnostics && rec.Length > 0 && rec.Data[0] >= 25 && _customFxLogs++ < 30)
+                            ReplayLog.Info("replay: 自定义 Fx 子类型 " + rec.Data[0] + " len=" + rec.Length
+                                + " t=" + (rec.TimeMs / 1000f).ToString("0.0") + "s");
                         // 首字节 14 = 背景音乐变化（"stop" 或 clip 名）
                         if (rec.Length > 1 && rec.Data[0] == 14)
                         {
@@ -1070,11 +1930,42 @@ namespace Together.Replay
                             return;
                         }
 
+                        // 首字节 30 = 攀爬实体（绳子/藤蔓的位置 + 资源 id + 折线点）
+                        if (rec.Length > 5 && rec.Data[0] == 30)
+                        {
+                            if (_climbLogs++ < 4)
+                                ReplayLog.Info("replay: Fx[30] 攀爬实体记录 len=" + rec.Length + " t=" + (rec.TimeMs / 1000f).ToString("0.0") + "s");
+                            try { _climbByBiome[BitConverter.ToInt16(rec.Data, 3)] = rec.Data; } catch { }
+                            ReplayClimbablesApply.Apply(rec.Data);
+                            return;
+                        }
+
                         // 首字节 24 = 背景墙装饰（wallholes 位置/旋转/音高/父块）
                         if (rec.Length > 5 && (rec.Data[0] == 24 || rec.Data[0] == 19))
                         {
-                            _lastWallholes = rec.Data;          // 存成状态，世界重建后重放
+                            try { _wallholesByBiome[BitConverter.ToUInt16(rec.Data, 3)] = rec.Data; } catch { }
                             ReplayWallholesApply.Apply(rec.Data);
+                            return;
+                        }
+
+                        // 首字节 26 = 水晶精灵染色（位置 + RGBA，本地随机色）
+                        if (rec.Length > 3 && rec.Data[0] == 26)
+                        {
+                            ReplayCrystalsApply.Apply(rec.Data);
+                            return;
+                        }
+
+                        // 首字节 28 = 商人状态（好感/敌对 + 商品列表）
+                        if (rec.Length > 4 && rec.Data[0] == 28)
+                        {
+                            ReplayTradersApply.Apply(rec.Data);
+                            return;
+                        }
+
+                        // 首字节 27 = 布娃娃肢体姿态（玩家名 + 15 根肢体）
+                        if (rec.Length > 4 && rec.Data[0] == 27)
+                        {
+                            ReplayRagdollApply.Apply(rec.Data);
                             return;
                         }
 
@@ -1091,7 +1982,17 @@ namespace Together.Replay
                                 offT += nlen2;
                                 int tlen = BitConverter.ToUInt16(rec.Data, offT);
                                 string ttext = System.Text.Encoding.UTF8.GetString(rec.Data, offT + 2, tlen);
-                                ReplayTalker.Show(rootName, tpos, ttext);
+
+                                // 7.5+ 末尾多一段 [玩家名长度 u8][玩家名]（老文件没有，按剩余字节判断）
+                                string pname = "";
+                                int after = offT + 2 + tlen;
+                                if (after + 1 <= rec.Length)
+                                {
+                                    int n2 = rec.Data[after];
+                                    if (n2 > 0 && after + 1 + n2 <= rec.Length)
+                                        pname = System.Text.Encoding.UTF8.GetString(rec.Data, after + 1, n2);
+                                }
+                                ReplayTalker.Show(rootName, tpos, ttext, pname);
                             }
                             catch (Exception e) { ReplayLog.Warn("replay: 台词应用失败 " + e.Message); }
                             return;
@@ -1260,6 +2161,20 @@ namespace Together.Replay
                                 if (_musicCtlLogs++ < 8) ReplayLog.Info("replay: 停歌（原版在这停了）");
                             }
                             catch (Exception e) { ReplayLog.Warn("replay: 停歌失败 " + e.Message); }
+                            return;
+                        }
+
+                        // 首字节 25 = 起某条 drone（[25][index]），与 20 对称
+                        if (rec.Length >= 2 && rec.Data[0] == 25)
+                        {
+                            try
+                            {
+                                var mmS2 = ReplayMusic.MM;
+                                int si2 = rec.Data[1];
+                                if (mmS2 != null) mmS2.StartDrone(si2);
+                                if (_musicCtlLogs++ < 8) ReplayLog.Info("replay: 起 drone " + si2);
+                            }
+                            catch (Exception e) { ReplayLog.Warn("replay: 起 drone 失败 " + e.Message); }
                             return;
                         }
 
@@ -1551,8 +2466,36 @@ namespace Together.Replay
             _restartTargetMs = timeMs;
             _restartPending = true;
             _restartNotBefore = Time.realtimeSinceStartup + 0.3f;
+            _seekRequestedAt = Time.realtimeSinceStartup;
+            HookSceneLoaded();
 
             try { ReplayBridge.DestroyAllClientEntities(); } catch { }
+
+            // 先精确干掉我们亲手绑过的那个空壳（不依赖名字/组件猜测）
+            try
+            {
+                var shell = ReplayMode.ShellPlayer;
+                if (shell != null && shell.gameObject != null)
+                {
+                    ReplayLog.Info("replay: seek 销毁已绑定的空壳 " + shell.gameObject.name);
+                    UnityEngine.Object.DestroyImmediate(shell.gameObject);
+                }
+                var sb2 = ReplayMode.ShellBody;
+                if (sb2 != null && sb2.gameObject != null)
+                {
+                    ReplayLog.Info("replay: seek 销毁空壳身体 " + sb2.gameObject.name);
+                    UnityEngine.Object.DestroyImmediate(sb2.gameObject);
+                }
+            }
+            catch (Exception e) { ReplayLog.Warn("replay: 销毁空壳失败 " + e.Message); }
+            finally { ReplayMode.ShellPlayer = null; ReplayMode.ShellBody = null; }
+
+            try
+            {
+                int killedNow = ReplayBridge.DestroyAllPlayers();
+                if (killedNow > 0) ReplayLog.Info("replay: seek 前清理玩家对象 " + killedNow + " 个");
+            }
+            catch { }
             Stop("seek-reload");
 
             try { SceneManager.LoadScene("SampleScene"); }
@@ -1566,6 +2509,17 @@ namespace Together.Replay
         {
             if (!_restartPending) return;
             if (Time.realtimeSinceStartup < _restartNotBefore) return;
+
+            // 必须等到"这次 seek 之后"发生的那次场景加载完成。
+            // 以前只看场景名——旧场景本来就叫 SampleScene，于是常常在重载真正开始前就 Begin，
+            // 上一局的身体/空壳还在场上（日志里 dump 能看到 Body_XXX）。
+            HookSceneLoaded();
+            if (_lastSceneLoadedAt < _seekRequestedAt)
+            {
+                if (Time.realtimeSinceStartup - _restartNotBefore > 20f)
+                    ReplayLog.Warn("replay: 等 sceneLoaded 超时 20s，继续尝试");
+                else return;
+            }
 
             string sceneName = "";
             try { sceneName = SceneManager.GetActiveScene().name; } catch { }
@@ -1592,6 +2546,8 @@ namespace Together.Replay
             }
 
             _restartPending = false;
+            ReplayMode.DumpPlayerLikeObjects("preBegin");
+            ReplayMode.ScheduleDump(3f);
             if (!Begin(Path))
             {
                 ReplayLog.Error("replay: seek 重启失败");

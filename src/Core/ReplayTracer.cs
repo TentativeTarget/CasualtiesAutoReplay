@@ -13,12 +13,17 @@ namespace Together.Replay
     {
         static int _fails;
 
+        /// <summary>我们正在重放一次"录下来的射击"：期间要放行 TurretScript.Shoot，
+        /// 同时屏蔽它带来的副作用（SendMessage / 建筑掉血 / 炮塔自言自语）。</summary>
+        public static bool InShot;
+
         public static void Fire(Vector3 origin, Vector3 dir)
         {
             if (dir.sqrMagnitude < 0.0001f) return;
 
             try
             {
+                InShot = true;
                 TurretScript.Shoot(new FireInfo
                 {
                     pos = origin,
@@ -34,6 +39,7 @@ namespace Together.Replay
             {
                 if (_fails++ < 3) ReplayLog.Warn("replay: 原生弹道失败 - " + e.Message);
             }
+            finally { InShot = false; }
 
             // 血迹不再跟着弹道补：录制端已经把血迹生成事件单独录下来了，
             // 这里再补会双份，而且空手/近战也有血。

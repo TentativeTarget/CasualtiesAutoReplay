@@ -5,6 +5,13 @@ namespace Together.Replay
 {
     internal static partial class ReplayRecorder
     {
+        /// <summary>商人状态（Fx[28]）：好感/敌对 + 商品列表，由 `ReplayTraders` 组包。</summary>
+        public static void TraderState(byte[] payload)
+        {
+            if (_writer == null || payload == null || payload.Length < 3) return;
+            WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
+        }
+
         /// <summary>记一条弹道（也走 Fx 记录，首字节 1 表示是线段）。</summary>
         public static void Shot(Vector2 origin, Vector2 dir, int pellets = 1, float spread = 0f)
         {
@@ -109,28 +116,142 @@ namespace Together.Replay
             WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
         }
 
+        /// <summary>本场写进去的台词条数（Stop 时打进日志，用来判断"没台词"是录制端还是回放端的问题）。</summary>
+        public static int TalkerLines;
+
         /// <summary>
         /// 记一条台词：payload = [10][x][y][nameLen u8][rootName][textLen u16][text]。
         /// 模组只在"对象已登记同步"时才转播台词，假客户端不触发登记，所以本地补录。
+        ///
+        /// 为什么要"攒 0.45 秒再写"：同一个人同一句话会被逐字推过来（实测 043604 里
+        /// "…huo" 连来 5 条：-h / -hu / -huo / -huo / -huo），直接写会让回放反复重打字。
+        /// 这里把同一句的最长版本攒一下，等不再变长（或换人/停录）再落一条。
         /// </summary>
-        public static void TalkerLine(Vector2 pos, string rootName, string text)
+        struct PendingTalk
+        {
+            public Vector2 Pos;
+            public string Root;
+            public string Text;
+            public string Player;   // 玩家名（NPC/商人留空）——回放靠它认人，名字比层级名稳
+            public float At;
+        }
+
+        static PendingTalk? _pendingTalk;
+        static int _talkerLineWarns;
+
+        public static void TalkerLine(Vector2 pos, string rootName, string text, string playerName = null)
         {
             if (_writer == null || string.IsNullOrEmpty(text)) return;
-            var nb = System.Text.Encoding.UTF8.GetBytes(rootName ?? "");
-            if (nb.Length > 200) nb = new byte[0];
-            var tb = System.Text.Encoding.UTF8.GetBytes(text);
 
-            var payload = new byte[10 + nb.Length + tb.Length];
-            payload[0] = 10;
-            BitConverter.GetBytes(pos.x).CopyTo(payload, 1);
-            BitConverter.GetBytes(pos.y).CopyTo(payload, 5);
-            payload[9] = (byte)nb.Length;
-            Array.Copy(nb, 0, payload, 10, nb.Length);
-            int offT = 10 + nb.Length;
-            BitConverter.GetBytes((ushort)tb.Length).CopyTo(payload, offT);
-            Array.Copy(tb, 0, payload, offT + 2, tb.Length);
-            WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
+            float now = Time.unscaledTime;
+            if (_pendingTalk.HasValue)
+            {
+                var p = _pendingTalk.Value;
+                bool sameSentence = p.Root == rootName && p.Player == playerName && now - p.At < 1.2f
+                    && (text.StartsWith(p.Text) || p.Text.StartsWith(text));
+                if (sameSentence)
+                {
+                    if (text.Length >= p.Text.Length) { p.Text = text; p.Pos = pos; }
+                    p.At = now;
+                    _pendingTalk = p;
+                    return;
+                }
+                FlushPendingTalk(true);   // 换人/换句：先把上一条写掉
+            }
+
+            _pendingTalk = new PendingTalk { Pos = pos, Root = rootName, Text = text, Player = playerName, At = now };
         }
+
+        /// <summary>每帧由 ReplayRecorder.Tick 调：这一句不再变长就落盘；force=true 立即落盘。</summary>
+        public static void FlushPendingTalk(bool force = false)
+        {
+            if (!_pendingTalk.HasValue) return;
+            var p = _pendingTalk.Value;
+            if (!force && Time.unscaledTime - p.At < 0.45f) return;
+            _pendingTalk = null;
+            if (_writer == null) return;
+
+            try
+            {
+                var nb = System.Text.Encoding.UTF8.GetBytes(p.Root ?? "");
+                if (nb.Length > 200) nb = new byte[0];
+                var tb = System.Text.Encoding.UTF8.GetBytes(p.Text ?? "");
+                if (tb.Length == 0) return;
+
+                // 布局：10 字节头 + 名字 + [文本长度 u16] + 文本。
+                // 2026-11-29 修：以前这里少算了那 2 字节长度字段，
+                // Array.Copy 每次都越界抛异常，而调用方的 try/catch 把异常吞了 ——
+                // 结果所有录像里一条 Fx[10] 都没有（"台词一直没录到"的真正原因）。
+                // 末尾追加 [玩家名长度 u8][玩家名]：回放靠它认人。
+                // 7.5 的老文件没有这段，读的时候按"剩余字节"判断即可。
+                var pb2 = System.Text.Encoding.UTF8.GetBytes(p.Player ?? "");
+                if (pb2.Length > 60) pb2 = new byte[0];
+
+                var payload = new byte[10 + nb.Length + 2 + tb.Length + 1 + pb2.Length];
+                payload[0] = 10;
+                BitConverter.GetBytes(p.Pos.x).CopyTo(payload, 1);
+                BitConverter.GetBytes(p.Pos.y).CopyTo(payload, 5);
+                payload[9] = (byte)nb.Length;
+                Array.Copy(nb, 0, payload, 10, nb.Length);
+                int offT = 10 + nb.Length;
+                BitConverter.GetBytes((ushort)tb.Length).CopyTo(payload, offT);
+                Array.Copy(tb, 0, payload, offT + 2, tb.Length);
+                int offP = offT + 2 + tb.Length;
+                payload[offP] = (byte)pb2.Length;
+                Array.Copy(pb2, 0, payload, offP + 1, pb2.Length);
+                WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
+                TalkerLines++;      // 真正写成功才计数
+            }
+            catch (Exception e)
+            {
+                if (_talkerLineWarns < 5)
+                {
+                    _talkerLineWarns++;
+                    ReplayLog.Warn("recorder: 台词写入失败 " + e.Message);
+                }
+            }
+        }
+
+        /// <summary>布娃娃姿态：payload = [27][nameLen u8][玩家名][count u8] + 每条 [x f32][y f32][rot f32]。</summary>
+        public static void RagdollPose(string playerName, Body body)
+        {
+            if (_writer == null || body == null || string.IsNullOrEmpty(playerName)) return;
+            try
+            {
+                var limbs = body.limbs;
+                if (limbs == null || limbs.Length == 0 || limbs.Length > 32) return;
+
+                var nb = System.Text.Encoding.UTF8.GetBytes(playerName);
+                if (nb.Length > 60) return;
+
+                int n = limbs.Length;
+                var payload = new byte[3 + nb.Length + n * 12];   // [27][len][name][count] + 12*n
+                payload[0] = 27;
+                payload[1] = (byte)nb.Length;
+                Array.Copy(nb, 0, payload, 2, nb.Length);
+                int off = 2 + nb.Length;
+                payload[off++] = (byte)n;
+
+                for (int i = 0; i < n; i++)
+                {
+                    var limb = limbs[i];
+                    var p = limb != null ? (Vector2)limb.transform.position : Vector2.zero;
+                    float rot = limb != null && limb.rb != null ? limb.rb.rotation : 0f;
+                    BitConverter.GetBytes(p.x).CopyTo(payload, off + 0);
+                    BitConverter.GetBytes(p.y).CopyTo(payload, off + 4);
+                    BitConverter.GetBytes(rot).CopyTo(payload, off + 8);
+                    off += 12;
+                }
+
+                WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
+            }
+            catch (Exception e)
+            {
+                if (_ragdollWarns < 3) { _ragdollWarns++; ReplayLog.Warn("ragdoll-rec: 写入失败 " + e.Message); }
+            }
+        }
+
+        static int _ragdollWarns;
 
         /// <summary>
         /// 记一条战斗音乐（蜘蛛进入战斗）：位置 + 主题号。
@@ -231,6 +352,16 @@ namespace Together.Replay
             if (_writer == null) return;
             if (index < 0 || index > 250) return;
             try { WriteToFile(ReplayKind.Fx, 0, new byte[] { 20, (byte)index }, 2); } catch { }
+        }
+
+        /// <summary>记一次 `MusicManager.StartDrone(index)`（payload = [25][index]）。
+        /// 与 DroneStop 对称：Thornback 转阶段是 StopDrone(10) + StartDrone(15)，只录“停”不录“起”，
+        /// 回放里那段战斗/击杀 drone 就永远不出来。</summary>
+        public static void DroneStart(int index)
+        {
+            if (_writer == null) return;
+            if (index < 0 || index > 250) return;
+            try { WriteToFile(ReplayKind.Fx, 0, new byte[] { 25, (byte)index }, 2); } catch { }
         }
 
         /// <summary>记一条背景音乐变化：payload = [14][clip 名 或 "stop"]。</summary>
@@ -370,8 +501,22 @@ namespace Together.Replay
             WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
         }
 
+        /// <summary>任意 Fx 状态批次（payload 已拼好，首字节=子类型）。</summary>
+        public static void FxPayload(byte[] payload)
+        {
+            if (_writer == null || payload == null || payload.Length < 2) return;
+            WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
+        }
+
         /// <summary>灯光状态批次（payload 已拼好，首字节 23）。</summary>
         public static void Lights(byte[] payload)
+        {
+            if (_writer == null || payload == null || payload.Length < 3) return;
+            WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
+        }
+
+        /// <summary>水晶精灵染色批次（payload 已拼好，首字节 26）。</summary>
+        public static void SpriteColors(byte[] payload)
         {
             if (_writer == null || payload == null || payload.Length < 3) return;
             WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);

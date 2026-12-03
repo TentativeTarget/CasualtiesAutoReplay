@@ -36,7 +36,10 @@ namespace Together.Replay
             try
             {
                 Directory.CreateDirectory(ReplayUiAssets.Dir);
-                Xor(png, 0, png.Length, name.Length);
+                // 注意：只异或副本再写盘，原数组留着进缓存——
+                // 否则缓存里是密文，Get() 拿到的解不开，图会"写进去了却读不出来"（2026-12-03 踩过）。
+                var enc = (byte[])png.Clone();
+                Xor(enc, 0, enc.Length, name.Length);
 
                 using (var fs = new FileStream(Path_, FileMode.OpenOrCreate, FileAccess.ReadWrite))
                 {
@@ -51,8 +54,8 @@ namespace Together.Replay
                     var w = new BinaryWriter(fs);
                     w.Write((ushort)nb.Length);
                     w.Write(nb);
-                    w.Write((uint)png.Length);
-                    w.Write(png);
+                    w.Write((uint)enc.Length);
+                    w.Write(enc);
                     w.Flush();
                 }
 

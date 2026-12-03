@@ -18,6 +18,7 @@ namespace Together.Replay
 
         public static void Tick()
         {
+            if (ReplayPlugin.SkipPeriodicTicks) return;
             if (_done) return;
             if (Time.unscaledTime < _next) return;
             _next = Time.unscaledTime + 2f;
@@ -39,8 +40,16 @@ namespace Together.Replay
                     catch (Exception e) { ReplayLog.Warn("ui: 注册 replaydump 失败 " + e.Message); }
                 }
 
+                try
+                {
+                    ConsoleCommandRegistry.Register("replayach",
+                        "Replay - show achievement gate state (diagnostic, no cheat)",
+                        new Command.Action(OnReplayAch));
+                }
+                catch (Exception e) { ReplayLog.Warn("ui: 注册 replayach 失败 " + e.Message); }
+
                 _done = true;
-                ReplayLog.Info("ui: 已注册控制台命令 replaypos（CUCoreLib）");
+                ReplayLog.Info("ui: 已注册控制台命令 replaypos / replayach（CUCoreLib）");
             }
             catch (Exception e)
             {
@@ -51,6 +60,32 @@ namespace Together.Replay
                 }
             }
         }
+        /// <summary>只读诊断：查成就是不是被（原版作弊判定或我们的回放守卫）关掉了。</summary>
+        static void OnReplayAch(string[] args)
+        {
+            try
+            {
+                string line = "replayach: disableAchievements=" + ReplayPatches.ReplayAchievementGuard.DisabledNow
+                    + "  replayActive=" + ReplayPump.IsActive
+                    + "  playerCheated=" + ReplayPatches.ReplayAchievementGuard.PlayerCheated
+                    + "  blocked=" + ReplayPatches.ReplayAchievementGuard.BlockedCount;
+                ReplayLog.Info(line);
+                try
+                {
+                    var t = typeof(ConsoleScript);
+                    var inst = t.GetField("instance",
+                        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                        ?.GetValue(null);
+                    if (inst != null)
+                        t.GetMethod("LogToConsole",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+                            null, new[] { typeof(string) }, null)?.Invoke(inst, new object[] { line });
+                }
+                catch { }
+            }
+            catch (Exception e) { ReplayLog.Warn("replayach 失败 " + e.Message); }
+        }
+
         static void OnReplayDump(string[] args)
         {
             try

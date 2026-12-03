@@ -96,6 +96,9 @@ namespace Together.Replay
         static bool _hadWorld;
         static int _cacheWorldToken = -1;
 
+        /// <summary>本文件录制期间进入过世界（用于判断"真的离开这一局了"）。</summary>
+        public static bool SawWorld { get; private set; }
+
         static readonly System.Collections.Generic.Dictionary<int, string> _worldFiles =
             new System.Collections.Generic.Dictionary<int, string>();
 
@@ -105,7 +108,7 @@ namespace Together.Replay
             {
                 var w = WorldGeneration.world;
                 bool exists = w != null && w.worldExists;
-                if (exists && !_hadWorld) { _worldToken++; _hadWorld = true; }
+                if (exists && !_hadWorld) { _worldToken++; _hadWorld = true; SawWorld = true; }
                 else if (!exists) _hadWorld = false;
             }
             catch { }
@@ -122,6 +125,11 @@ namespace Together.Replay
         static bool _needPhantom;
         static bool _sawBootstrap;
         static bool _sawStartGame;
+
+        // 录制期间缓存的玩家信息快照（停止时优先用它，见 Stop 里的说明）
+        static int _snapPlayers;
+        static string _snapNames, _snapPinfo, _snapSpecies;
+        static float _nextPlayerSnap;
         static byte[] _scratch = new byte[ReplayConst.MaxRecord];
 
         // 威胁音乐状态采样（逐帧，只在有变化时写一条）
@@ -131,6 +139,7 @@ namespace Together.Replay
         public static bool Start()
         {
             if (_writer != null) return true;
+            FlushPendingTalk(true);   // 上一场残留的待写台词先清掉（_writer 为空时只会清状态）
             if (!Net.IsServer)
             {
                 ReplayLog.Warn("recorder: 只有主机/专用服务器能开全知录制");
@@ -150,6 +159,22 @@ namespace Together.Replay
                     { "started", DateTime.UtcNow.ToString("o") },
                 };
                 writer = new ReplayWriter(_path, meta);
+
+                // 环境光档位（0/1/2 → 0 / 0.12 / 0.4）是**运行设置**，不是场景数据：
+                // 回放进程里 WorldGeneration.runSettings 默认是 0（全黑），不记的话回放永远是黑的。
+                try
+                {
+                    if (WorldGeneration.runSettings != null)
+                    {
+                        object v;
+                        if (WorldGeneration.runSettings.TryGetValue("ambientlight", out v) && v != null)
+                            writer.SetMeta("ambient", System.Convert.ToInt32(v).ToString());
+                    }
+                    if (ConsoleScript.instance != null)
+                        writer.SetMeta("fullbright", ConsoleScript.instance.fullBright ? "1" : "0");
+                }
+                catch { }
+
                 // tickrate 不能用常量：这游戏的服务端 TPS 是 50（不是 30），而且会波动
                 try
                 {
@@ -174,6 +199,8 @@ namespace Together.Replay
             // 后面半路开录的文件头也会写 bootstrap=1，回放时以为有引导，
             // 结果客户端永远建不出世界（HANDOVER 6.1 的"卡在大厅"就是这个）。
             _sawStartGame = false;
+            _snapPlayers = 0; _snapNames = null; _snapPinfo = null; _snapSpecies = null; _nextPlayerSnap = 0f;
+            SawWorld = false;
             _rngCaptured = false;
             _seedCaptured = false;
             _biomeRecorded = false;   // 同一个道理：否则第二份文件的头里永远没有 biome，层名会错
@@ -411,6 +438,31 @@ namespace Together.Replay
                 {
                     int biome = WorldGeneration.world.biomeDepth;
                     writer.SetMeta("biome", biome.ToString());
+                    // 训练场也是 biome 0，靠这个标记和正常第 1 层区分开
+                    try
+                    {
+                        // 训练场最可靠的判据是世界的场景覆盖类型（教程），TutorialHandler 只是补充
+                        bool train = false;
+                        try { train = WorldGeneration.world.biomeOverride == WorldGeneration.OverrideSceneType.Tutorial; } catch { }
+                        if (!train) { try { train = TutorialHandler.main != null; } catch { } }
+                        writer.SetMeta("train", train ? "1" : "0");
+                    }
+                    catch { }
+
+                    // 环境光档位要等世界/运行设置就绪后才有，开始时那一次可能读不到
+                    try
+                    {
+                        if (WorldGeneration.runSettings != null)
+                        {
+                            object av;
+                            if (WorldGeneration.runSettings.TryGetValue("ambientlight", out av) && av != null)
+                                writer.SetMeta("ambient", System.Convert.ToInt32(av).ToString());
+                        }
+                        if (ConsoleScript.instance != null)
+                            writer.SetMeta("fullbright", ConsoleScript.instance.fullBright ? "1" : "0");
+                    }
+                    catch { }
+
                     ReplayLog.Info("recorder: biome=" + biome + " 已记录");
                 }
 
@@ -431,6 +483,7 @@ namespace Together.Replay
             if (_writer == null) return;
             try
             {
+                FlushPendingTalk(true);   // 最后一句台词别丢
                 // 只认"真的写进了这个文件"（_sawStartGame 现在按内容置位）
                 _writer.SetMeta("bootstrap", _sawStartGame ? "1" : "0");
                 if (_sawStartGame) _writer.SetMeta("bootrec", "1");
@@ -439,46 +492,38 @@ namespace Together.Replay
                 ReplayLog.Info("recorder: 攻击转播 " + _attackRelays + " 条 / 挥爪事件 " + _swings + " 条");
                 _writer.SetMeta("les", ReplayVersion.LesVersion);
 
-            // 记录本地玩家物种（加载界面角色图用）
+            // 玩家信息（物种/人数/名单）用录制期间缓存的快照。
+            // 直接读 `BodyToPlayerDict` 在"换层时保存并退出"这种场景下会读到已经被清空的表，
+            // 结果卡片上只剩 1 个玩家、名字全空 —— 这就是"能放但玩家数据显示错误"。
             try
             {
-                var lp = ScavPlayer.LocalPlayer;
-                var lb = lp != null ? lp.body : null;
-                string sp = SpeciesName(lb);
-                if (!string.IsNullOrEmpty(sp)) _writer.SetMeta("species", sp);
-
-                // 玩家数量 + 玩家名（详情页展示用）
-                int players = 0;
-                var names = new System.Text.StringBuilder();
-                var detail = new System.Text.StringBuilder();
-                try
+                if (string.IsNullOrEmpty(_snapSpecies))
                 {
-                    foreach (var kv in ScavPlayer.BodyToPlayerDict)
-                    {
-                        if (kv.Value == null) continue;
-                        players++;
-                        string nm = kv.Value.playerName;
-                        if (string.IsNullOrEmpty(nm)) nm = "?";
-                        nm = nm.Replace(",", " ").Replace("=", " ").Replace(";", " ").Replace("/", " ");
-
-                        // 每个玩家的种族（charType）
-                        string sp2 = null;
-                        try { sp2 = SpeciesName(kv.Value.body); }
-                        catch { }
-                        if (string.IsNullOrEmpty(sp2)) sp2 = "?";
-
-                        if (names.Length > 0) names.Append(",");
-                        names.Append(nm);
-
-                        if (detail.Length > 0) detail.Append(";");
-                        detail.Append(nm).Append("/").Append(sp2);
-                    }
+                    var lp = ScavPlayer.LocalPlayer;
+                    var lb = lp != null ? lp.body : null;
+                    string sp = SpeciesName(lb);
+                    if (!string.IsNullOrEmpty(sp)) _snapSpecies = sp;
                 }
-                catch { }
+                if (!string.IsNullOrEmpty(_snapSpecies)) _writer.SetMeta("species", _snapSpecies);
+
+                int players = _snapPlayers;
+                string names = _snapNames;
+                string detail = _snapPinfo;
+
+                // 快照还没采到（极短的录制）→ 退回现读
+                if (players <= 0)
+                {
+                    string sp2;
+                    SamplePlayerMeta(out players, out names, out detail, out sp2);
+                    if (!string.IsNullOrEmpty(sp2) && string.IsNullOrEmpty(_snapSpecies)) _writer.SetMeta("species", sp2);
+                }
+
                 if (players <= 0) players = 1;
                 _writer.SetMeta("players", players.ToString());
-                if (names.Length > 0) _writer.SetMeta("names", names.ToString());
-                if (detail.Length > 0) _writer.SetMeta("pinfo", detail.ToString());
+                if (!string.IsNullOrEmpty(names)) _writer.SetMeta("names", names);
+                if (!string.IsNullOrEmpty(detail)) _writer.SetMeta("pinfo", detail);
+                ReplayLog.Info("recorder: 玩家信息 人数=" + players + " 名单=" + (names ?? "-")
+                    + (_snapPlayers > 0 ? "（录制期快照）" : "（停止时现读）"));
             }
             catch { }
                 _writer.SetMeta("records", _writer.RecordCount.ToString());
@@ -523,6 +568,8 @@ namespace Together.Replay
                 }
                 ReplayLog.Info("recorder: ===== 停止录制 frame=" + Time.frameCount + " t=" + Time.realtimeSinceStartup.ToString("0.00") + " =====");
                 ReplayLog.Info("recorder: 停止，文件 " + _path + " (" + (BytesWritten / 1024 / 1024) + " MB)");
+                ReplayLog.Info("recorder: 台词记录 " + TalkerLines + " 条（0 = 这局没有任何 Talker.Talk/强制台词被录到）");
+                TalkerLines = 0;
             }
         }
 
@@ -674,10 +721,71 @@ namespace Together.Replay
             catch { }
         }
 
+        /// <summary>把当前世界里的玩家信息扫成一份"人数/名单/名字+种族/本地物种"。</summary>
+        static void SamplePlayerMeta(out int players, out string names, out string pinfo, out string species)
+        {
+            players = 0; names = null; pinfo = null; species = null;
+            try
+            {
+                var nb = new System.Text.StringBuilder();
+                var db = new System.Text.StringBuilder();
+                foreach (var kv in ScavPlayer.BodyToPlayerDict)
+                {
+                    if (kv.Value == null) continue;
+                    players++;
+                    string nm = kv.Value.playerName;
+                    if (string.IsNullOrEmpty(nm)) nm = "?";
+                    nm = nm.Replace(",", " ").Replace("=", " ").Replace(";", " ").Replace("/", " ");
+
+                    string sp = null;
+                    try { sp = SpeciesName(kv.Value.body); } catch { }
+                    if (string.IsNullOrEmpty(sp)) sp = "?";
+
+                    if (nb.Length > 0) nb.Append(",");
+                    nb.Append(nm);
+
+                    if (db.Length > 0) db.Append(";");
+                    db.Append(nm).Append("/").Append(sp);
+                }
+                names = nb.Length > 0 ? nb.ToString() : null;
+                pinfo = db.Length > 0 ? db.ToString() : null;
+            }
+            catch { }
+
+            try
+            {
+                var lp = ScavPlayer.LocalPlayer;
+                species = SpeciesName(lp != null ? lp.body : null);
+            }
+            catch { }
+        }
+
+        /// <summary>录制中每 2 秒刷新一次玩家快照（换层/退出的瞬间字典可能已经空了）。</summary>
+        static void SamplePlayerSnapshot(float now)
+        {
+            if (now < _nextPlayerSnap) return;
+            _nextPlayerSnap = now + 2f;
+            try
+            {
+                int p; string n, d, s;
+                SamplePlayerMeta(out p, out n, out d, out s);
+                if (p > 0)
+                {
+                    _snapPlayers = p;
+                    _snapNames = n;
+                    _snapPinfo = d;
+                }
+                if (!string.IsNullOrEmpty(s)) _snapSpecies = s;
+            }
+            catch { }
+        }
+
         public static void Tick()
         {
             if (_writer == null) return;
+            FlushPendingTalk();      // 台词攒够 0.45s 不再变长就落盘
             TrackWorld();
+            SamplePlayerSnapshot(Time.unscaledTime);
 
             // 世界出现后再补写指纹（开局那一刻世界还没生成，算不出来）
             if (!_sigWritten && WorldGeneration.world != null && WorldGeneration.world.worldExists)
@@ -803,6 +911,13 @@ namespace Together.Replay
                 {
                     int b = WorldGeneration.world.biomeDepth;
                     _writer.SetMeta("biome", b.ToString());
+                    try
+                    {
+                        bool tr2 = WorldGeneration.world != null
+                            && WorldGeneration.world.biomeOverride == WorldGeneration.OverrideSceneType.Tutorial;
+                        _writer.SetMeta("train", tr2 ? "1" : "0");
+                    }
+                    catch { }
                     ReplayLog.Info("recorder: 首层 biome=" + b + " 已写入文件头");
                 }
                 catch { }
@@ -1084,6 +1199,21 @@ namespace Together.Replay
             try
             {
                 if (!Net.IsServer) return;
+
+                // 已经有真玩家了 → 假客户端必须摘掉。
+                // 否则 mod 会往不存在的 id 发包（UNKNOWN PLAYER），整轮广播中断，真玩家 10 秒超时掉线。
+                int players = ReplayBridge.PlayerCount();
+                if (players >= 2)
+                {
+                    ReplayBridge.RemoveFakeClient(ReplayPlugin.FakeClientId);
+                    if (_fakeClientLogged)
+                    {
+                        _fakeClientLogged = false;
+                        ReplayLog.Info("recorder: 有真玩家了，已移除假客户端 id=" + ReplayPlugin.FakeClientId + "（players=" + players + "）");
+                    }
+                    return;
+                }
+
                 bool added = ReplayBridge.EnsureFakeClient(ReplayPlugin.FakeClientId);
                 if (++_listLogs <= 8)
                     ReplayLog.Info("recorder: 广播列表 " + ReplayBridge.ListCounts());
@@ -1186,19 +1316,41 @@ namespace Together.Replay
             double now = Clock.Elapsed.TotalSeconds;
             if (now < _nextPhantomSync) return;
             _nextPhantomSync = now + 2.0;
-            if (_phantomBodyHidden) return;   // 处理过一次就够了
 
+            // 以前这里有句 `if (_phantomBodyHidden) return;` —— 幽灵身体只在开录后同步过一次位置，
+            // 之后永远停在那一刻站着的地方。而模组的布娃娃同步是**按幽灵位置 40m 圈**发数据的
+            //（Player.SlowButFastUpdate → GetBodiesInRadius(pos, 40) → ToggleSyncGroup(SyncGroup3)）：
+            // 人走远了，远处的布娃娃姿态根本不会发给幽灵客户端，也就录不进去 ——
+            // 回放里就是"布娃娃在原地冻住"。现在每 2 秒把幽灵搬回宿主身上（隐藏只做一次）。
             try
             {
                 if (!ScavPlayer.TryGetPlayerFromClientId(_player.Id, out var ghost)) return;
                 if (ghost == null || ghost.body == null) return;
+
+                // 模组的布娃娃同步条件里还有 `plr.ServerPlayerState.is_loaded_in`：
+                // 它只在服务器收到这个客户端的 SERVER_ClientCharacterSyncUpdate 后才置真，
+                // 而幽灵客户端从不发包 → 永远是 false → SyncGroup3 从来不开 → 布娃娃姿态一条都发不出来。
+                try
+                {
+                    var sps = ghost.ServerPlayerState;
+                    if (sps != null)
+                    {
+                        if (!sps.is_loaded_in)
+                        {
+                            sps.is_loaded_in = true;
+                            ReplayLog.Info("recorder: 幽灵玩家标记 is_loaded_in=true（布娃娃 SyncGroup3 需要）");
+                        }
+                        sps.did_give_spawn_location = true;
+                    }
+                }
+                catch { }
 
                 var host = ScavPlayer.LocalPlayer;
                 if (host == null || host.body == null) return;
 
                 // 照抄游戏 noclip 的做法：关掉刚体模拟，身体就不会再下落/碰撞/受伤
                 var rb = ghost.body.GetComponent<Rigidbody2D>();
-                if (rb != null) { rb.velocity = Vector2.zero; rb.angularVelocity = 0f; rb.simulated = false; }
+                if (rb != null && rb.simulated) { rb.velocity = Vector2.zero; rb.angularVelocity = 0f; rb.simulated = false; }
 
                 ghost.body.transform.position = host.body.transform.position;
 
@@ -1207,7 +1359,7 @@ namespace Together.Replay
                     _phantomBodyHidden = true;
                     foreach (var r in ghost.body.GetComponentsInChildren<Renderer>(true))
                         if (r != null) r.enabled = false;
-                    ReplayLog.Info("recorder: 幽灵身体已设为无碰撞/不可见（仅保留实体同步）");
+                    ReplayLog.Info("recorder: 幽灵身体已设为无碰撞/不可见（并跟随宿主位置，保证布娃娃同步）");
                 }
             }
             catch { }
@@ -1254,6 +1406,9 @@ namespace Together.Replay
         static void OnServerPacketCore(byte[] data, int length, byte pov, bool broadcast)
         {
             byte msgId = data[0];
+
+            // 生成事件必须写在消息之前：回放端要先知道 epoch/阶段，再收到这条消息
+            try { ReplayGenRecorder.OnServerMsg(msgId); } catch { }
 
             if (msgId == (byte)NetmsgId.CLIENT_PlayerBodyAttack_Relay) _attackRelays++;
 
@@ -1370,10 +1525,18 @@ namespace Together.Replay
         static int _attackRelays;
         static int _swings;
 
-        internal static void WriteChunk(byte[] data, int length)
+        /// <summary>地形块：pov 字段复用为生成批次 epoch 的低 8 位（v7.7 起），回放端用它归组。</summary>
+        internal static void WriteChunk(byte[] data, int length, byte epochLow = 0)
         {
             if (_writer == null) return;
-            WriteToFile(ReplayKind.Chunk, 0, data, length);
+            WriteToFile(ReplayKind.Chunk, epochLow, data, length);
+        }
+
+        /// <summary>生成事件（Fx[29]）：开局/种子/重建开始/重建结束/清空/层修饰/批次头。</summary>
+        internal static void GenEvent(byte[] payload)
+        {
+            if (_writer == null || payload == null || payload.Length < 6) return;
+            WriteToFile(ReplayKind.Fx, 0, payload, payload.Length);
         }
 
         /// <summary>记一条挥爪事件（playerId 放在 pov 字段）。</summary>

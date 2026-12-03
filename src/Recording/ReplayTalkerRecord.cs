@@ -20,6 +20,79 @@ namespace Together.Replay
         static float _lastAt = -1f;
         static string _lastText;
 
+        /// <summary>说话者如果是真人玩家，记下玩家名（回放靠它认人）。</summary>
+        internal static string PlayerNameOf(Talker talker)
+        {
+            try
+            {
+                var body = talker != null ? talker.body : null;
+                if (body == null) return null;
+                ScavPlayer plr;
+                if (ScavPlayer.BodyToPlayerDict.TryGetValue(body, out plr) && plr != null)
+                    return plr.playerName;
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>把台词里的 &lt;limb&gt; 替换成实际部位名（游戏只在服务端 Talk 里替换，
+        /// 模组的 ForceNoSpeechImpairment 直接把原始串写上屏幕，TMP 会把它当标签吃掉，
+        /// 玩家看到的就是 "&lt;/limb&gt;" 之类的残片）。取当前伤得最重的部位作为近似。</summary>
+        // 最近一次 Talk(lines, limb) 的 limb：台词里的 <limb> 指的就是它
+        static readonly Dictionary<Talker, Limb> _limbHint = new Dictionary<Talker, Limb>();
+        static readonly Dictionary<Talker, float> _limbHintAt = new Dictionary<Talker, float>();
+
+        internal static void RememberLimb(Talker talker, Limb limb)
+        {
+            try
+            {
+                if (talker == null || limb == null) return;
+                _limbHint[talker] = limb;
+                _limbHintAt[talker] = Time.unscaledTime;
+            }
+            catch { }
+        }
+
+        internal static string FixLimbTag(string text, Talker talker)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(text) || text.IndexOf("<limb>", System.StringComparison.Ordinal) < 0) return text;
+                string name = null;
+                var b = talker != null ? talker.body : null;
+
+                // ① 优先用游戏真的传进 Talk 的那个 limb（感染/残废台词都是特定部位）
+                if (talker != null)
+                {
+                    float at;
+                    Limb hinted;
+                    if (_limbHint.TryGetValue(talker, out hinted) && hinted != null
+                        && _limbHintAt.TryGetValue(talker, out at) && Time.unscaledTime - at < 3f)
+                        name = hinted.shortName;
+                }
+
+                // ② 没有提示才猜：感染最重的 → 最难用的（肌肉最少）→ 综合伤最重的
+                if (string.IsNullOrEmpty(name) && b != null && b.limbs != null)
+                {
+                    Limb infected = null, unusable = null, worst = null;
+                    foreach (var l in b.limbs)
+                    {
+                        if (l == null) continue;
+                        if (l.infectionAmount > 0.5f && (infected == null || l.infectionAmount > infected.infectionAmount)) infected = l;
+                        if (unusable == null || l.muscleHealth < unusable.muscleHealth) unusable = l;
+                        float h = Mathf.Min(l.skinHealth, l.muscleHealth);
+                        if (worst == null || h < Mathf.Min(worst.skinHealth, worst.muscleHealth)) worst = l;
+                    }
+                    var pick = infected != null && infected.infectionAmount > 25f ? infected : (unusable != null ? unusable : worst);
+                    if (pick != null) name = pick.shortName;
+                }
+
+                if (string.IsNullOrEmpty(name)) name = "limb";
+                return text.Replace("<limb>", name.ToLower());
+            }
+            catch { return text; }
+        }
+
         internal static void Note(Talker talker, string text)
         {
             try
@@ -28,6 +101,8 @@ namespace Together.Replay
                 if (!Net.IsServer) return;
                 if (ReplayChatLogFilter.IsRecent(text)) return;   // 这条是聊天，交给网络录制
 
+                text = FixLimbTag(text, talker);
+
                 float now = Time.unscaledTime;
                 if (text == _lastText && now - _lastAt < 0.3f) return;
                 _lastText = text;
@@ -35,7 +110,7 @@ namespace Together.Replay
 
                 var root = talker.transform.root;
                 ReplayRecorder.TalkerLine((Vector2)talker.transform.position,
-                    root != null ? root.name : talker.gameObject.name, text);
+                    root != null ? root.name : talker.gameObject.name, text, PlayerNameOf(talker));
             }
             catch { }
         }
@@ -143,7 +218,7 @@ namespace Together.Replay
 
                 var root = __instance.transform.root;
                 string rn = root != null ? root.name : __instance.gameObject.name;
-                ReplayRecorder.TalkerLine((Vector2)__instance.transform.position, rn, text);
+                ReplayRecorder.TalkerLine((Vector2)__instance.transform.position, rn, text, ReplayTalkerRecord.PlayerNameOf(__instance));
 
                 if (_logs < 5) { _logs++; ReplayLog.Info("talker-rec: " + text); }
             }

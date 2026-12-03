@@ -38,7 +38,7 @@ namespace Together.Replay
         ///  - 次版本：只追加字段/元数据（同主版本内互相可读）。
         /// </summary>
         public const ushort VersionMajor = 7;   // 7.x：关键帧带层号
-        public const ushort VersionMinor = 3;   // 7.x：布局未变，只追加 meta 与新记录类型（7.1 种子指纹 / 7.2 灯光 / 7.3 背景墙装饰）
+        public const ushort VersionMinor = 7;   // 7.7：Fx[29] 生成事件（epoch/layer/生成起止/清空），chunk 记录的 pov 复用为 epoch 低 8 位
         public const ushort Version = VersionMajor;   // 兼容旧代码：主版本号
         /// <summary>
         /// 兼容策略：只保证兼容「当前版本」和「上一版」，跨 2 个大版本。
@@ -343,7 +343,7 @@ namespace Together.Replay
 
     internal sealed class ReplayReader : IDisposable
     {
-        readonly FileStream _fs;
+        readonly Stream _fs;
         readonly byte[] _block = new byte[ReplayConst.BlockSize + 4096];
         readonly byte[] _packed = new byte[ReplayConst.BlockSize + 4096];
         readonly List<BlockIndexEntry> _index = new List<BlockIndexEntry>();
@@ -358,6 +358,8 @@ namespace Together.Replay
         public uint RecordCount { get; private set; }
         /// <summary>该文件实际的容器布局版本（用于兼容分支）。</summary>
         public ushort LayoutVersion { get; private set; }
+        /// <summary>次版本：v7.7 起有 Fx[29] 生成事件。</summary>
+        public ushort MinorVersion { get; private set; }
         /// <summary>实际读到的格式版本串，如 v7.0。</summary>
         public string FormatText { get; private set; } = "?";
         public long StartUnixMs { get; private set; }
@@ -392,7 +394,16 @@ namespace Together.Replay
         public ReplayReader(string path)
         {
             Path = path;
-            _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (ReplayPlugin.PreloadReplayIntoMemory)
+            {
+                // 整包读进内存：回放期间不再读盘，避免偶发的 IO 停顿（磁盘/杀软扫描）
+                var all = System.IO.File.ReadAllBytes(path);
+                _fs = new MemoryStream(all, 0, all.Length, false, false);
+            }
+            else
+            {
+                _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            }
             var header = new byte[ReplayConst.HeaderSize];
             ReadFully(_fs, header, header.Length);
             if (BitConverter.ToUInt32(header, 0) != ReplayConst.Magic) throw new InvalidDataException("not a CTRP replay");
@@ -405,6 +416,7 @@ namespace Together.Replay
                     + ReplayConst.MinSupportedMajor + ".x ~ v" + ReplayConst.VersionMajor + ".x），请重录");
             // 同主版本内，次版本只追加字段 → 直接可读；未来跨主版本时在这里按 ver 分派
             LayoutVersion = ver;
+            MinorVersion = minor;
             FormatText = "v" + ver + "." + minor;
 
             StartUnixMs = BitConverter.ToInt64(header, 8);

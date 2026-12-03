@@ -95,10 +95,11 @@ namespace Together.Replay
         {
             var style = new GUIStyle(GUI.skin.button)
             {
-                fontSize = Mathf.RoundToInt(13 * sc),
+                fontSize = ReplayUiScale.Px(13 * sc),
                 alignment = icon != null ? TextAnchor.MiddleLeft : TextAnchor.MiddleCenter,
                 padding = new RectOffset(icon != null ? Mathf.RoundToInt(r.height * 0.9f) : 6, 6, 0, 0)
             };
+            if (ReplayUiAssets.GameFont != null) style.font = ReplayUiAssets.GameFont;
 
             if (GUI.Button(r, text, style)) onClick?.Invoke();
 
@@ -127,6 +128,22 @@ namespace Together.Replay
             GUI.DrawTexture(dst, tex, ScaleMode.ScaleToFit, true);
         }
 
+        /// <summary>按按钮实际字体/字号测文字宽度（含左右内边距），用于自适应按钮尺寸。</summary>
+        internal static float Measure(string text, float sc)
+        {
+            try
+            {
+                var style = new GUIStyle(GUI.skin.label)
+                {
+                    fontSize = ReplayUiScale.Px(13 * sc)
+                };
+                if (ReplayUiAssets.GameFont != null) style.font = ReplayUiAssets.GameFont;
+                var sz = style.CalcSize(new GUIContent(text ?? ""));
+                return sz.x + ReplayUiScale.Px(18 * sc);
+            }
+            catch { return 64f * sc; }
+        }
+
         /// <summary>游戏风格按钮：九宫格底图 + 居中文字。</summary>
         internal static void Button(Rect r, string text, float sc, Action onClick)
         {
@@ -142,9 +159,10 @@ namespace Together.Replay
 
             var style = new GUIStyle(GUI.skin.label)
             {
-                fontSize = Mathf.RoundToInt(13 * sc),
+                fontSize = ReplayUiScale.Px(13 * sc),
                 alignment = TextAnchor.MiddleCenter
             };
+            if (ReplayUiAssets.GameFont != null) style.font = ReplayUiAssets.GameFont;
             GUI.Label(r, text, style);
 
             if (GUI.Button(r, GUIContent.none, GUIStyle.none))
@@ -173,7 +191,7 @@ namespace Together.Replay
                     if (_gateLogs < 3)
                     {
                         _gateLogs++;
-                        ReplayLog.Info("ui: 暂不绘制 menu=" + inMenu + " world=" + inWorld0
+                        ReplayLog.Info(ReplayText.T("ui: 暂不绘制 menu=") + inMenu + " world=" + inWorld0
                             + " scene=" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name);
                     }
                     return;
@@ -315,20 +333,20 @@ namespace Together.Replay
 
             rect = target;
 
-            var label = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(16 * sc) };
-            var small = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(12 * sc) };
+            var label = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(16 * sc) };
+            var small = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(12 * sc) };
 
             float pad = 14 * sc, y = rect.y + 10 * sc;
             float innerW = rect.width - pad * 2;
 
-            GUI.Label(new Rect(rect.x + pad, y, innerW, 22 * sc), "录制", label);
+            GUI.Label(new Rect(rect.x + pad, y, innerW, 22 * sc), ReplayText.T("录制"), label);
             y += 26 * sc;
 
             var ring = ReplayRecorder.Ring;
             string stateText = recNow
-                ? ("录制中  " + (ring.Bytes / 1024 / 1024) + " MB / " + ring.Count + " 条")
-                : "空闲";
-            if (ReplayRecorder.IsClipMarked) stateText += "   · 入点已标记";
+                ? (ReplayText.T("录制中  ") + (ring.Bytes / 1024 / 1024) + " MB / " + ring.Count + ReplayText.T(" 条"))
+                : ReplayText.T("空闲");
+            if (ReplayRecorder.IsClipMarked) stateText += ReplayText.T("   · 入点已标记");
             GUI.Label(new Rect(rect.x + pad, y, innerW, 18 * sc), stateText, small);
             y += 22 * sc;
 
@@ -336,13 +354,13 @@ namespace Together.Replay
             float bh = 36 * sc, bgap = 8 * sc;
             float bw = (innerW - bgap) * 0.5f;
             bool rec = ReplayRecorder.IsRecording;
-            Button(new Rect(rect.x + pad, y, bw, bh), rec ? "停止录制" : "开始录制", sc,
+            Button(new Rect(rect.x + pad, y, bw, bh), rec ? ReplayText.T("停止录制") : ReplayText.T("开始录制"), sc,
                    () => { if (rec) ReplayRecorder.Stop(); else ReplayRecorder.Start(); });
             bool marked = ReplayRecorder.IsClipMarked;
             bool exporting = ReplayRecorder.IsClipExporting;
             var oldBg = GUI.backgroundColor;
 
-            string clipLabel = exporting ? "导出中…" : (marked ? "出点（导出）" : "入点");
+            string clipLabel = exporting ? ReplayText.T("导出中…") : (marked ? ReplayText.T("出点（导出）") : ReplayText.T("入点"));
             if (marked && !exporting) GUI.backgroundColor = new Color(1f, 0.62f, 0.42f);   // 等待出点：高亮
 
             bool oldEnabled = GUI.enabled;
@@ -361,18 +379,18 @@ namespace Together.Replay
             }
 
             GUI.Label(new Rect(rect.x + pad, y, innerW, 18 * sc),
-                ReplayRecorder.HasBootstrap ? "引导包：已缓存" : "引导包：无（片段无法独立回放）", small);
+                ReplayRecorder.HasBootstrap ? ReplayText.T("引导包：已缓存") : ReplayText.T("引导包：无（片段无法独立回放）"), small);
             y += 20 * sc;
 
             if (!string.IsNullOrEmpty(SourceMismatch))
             {
                 var warn = new GUIStyle(small);
                 warn.normal.textColor = new Color(1f, 0.55f, 0.35f);
-                GUI.Label(new Rect(rect.x + pad, y, innerW, 18 * sc), "⚠ 版本不一致：" + SourceMismatch, warn);
+                GUI.Label(new Rect(rect.x + pad, y, innerW, 18 * sc), ReplayText.T("⚠ 版本不一致：") + SourceMismatch, warn);
                 y += 20 * sc;
             }
 
-            GUI.Label(new Rect(rect.x + pad, y, rect.width - pad * 2, 20 * sc), "最近片段", small);
+            GUI.Label(new Rect(rect.x + pad, y, rect.width - pad * 2, 20 * sc), ReplayText.T("最近片段"), small);
             y += 22 * sc;
 
             Scan();
@@ -380,13 +398,13 @@ namespace Together.Replay
             var area = new Rect(rect.x + pad, y, rect.width - pad * 2, Mathf.Max(60 * sc, listH));
             GUILayout.BeginArea(area);
             _scroll = GUILayout.BeginScrollView(_scroll);
-            if (_clips.Length == 0) GUILayout.Label("按下F6开始录制片段", small);
+            if (_clips.Length == 0) GUILayout.Label(ReplayText.T("点「入点」开始录制片段"), small);
             foreach (var f in _clips)
             {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(Path.GetFileName(f), small, GUILayout.Width(200 * sc));
-                if (GUILayout.Button("播放", GUILayout.Width(70 * sc))) ReplayPump.Begin(f);
-                if (GUILayout.Button("删除", GUILayout.Width(70 * sc)))
+                if (GUILayout.Button(ReplayText.T("播放"), GUILayout.Width(70 * sc))) ReplayPump.Begin(f);
+                if (GUILayout.Button(ReplayText.T("删除"), GUILayout.Width(70 * sc)))
                 {
                     try { File.Delete(f); Scan(true); } catch { }
                 }

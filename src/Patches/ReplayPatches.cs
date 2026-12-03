@@ -61,6 +61,88 @@ namespace Together.Replay
 
         // ---- 单播：带 knetid，能拿到收件人 ----
         [HarmonyPatch]
+        /// <summary>记录设置页当前标签，语言切换后用它重建页面（CCL 的条目文字是建页时读的）。</summary>
+        [HarmonyPatch(typeof(SettingsMenu), "SelectTab", new Type[] { typeof(Setting.SettingCategory) })]
+        internal static class ReplaySettingsTabTracker
+        {
+            static void Postfix(Setting.SettingCategory category) => CurrentCategory = category;
+        }
+
+        internal static Setting.SettingCategory? CurrentCategory;
+
+
+        /// <summary>诊断：回放里 R 健康面板第二次打不开时，记录被哪一条早退拦下。</summary>
+        [HarmonyPatch(typeof(PlayerCamera), "ToggleWoundView")]
+
+        /// <summary>诊断：R 按下时是否真的进了 HandleInput、搜索框是否抢焦点。</summary>
+        [HarmonyPatch(typeof(PlayerCamera), "HandleInput")]
+        internal static class ReplayRKeyProbe
+        {
+            static int _n;
+            static void Prefix(PlayerCamera __instance)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || _n >= 30) return;
+                    KeyCode rk = KeyBinds.GetBind("woundview");
+                    if (!Input.GetKeyDown(rk) && !Input.GetKeyDown(KeyCode.R)) return;
+                    _n++;
+                    string focus = "-";
+                    try { focus = __instance.recipeFilterField != null && __instance.recipeFilterField.isFocused ? "field" : "none"; } catch { }
+                    var wv = __instance.woundView;
+                    ReplayLog.Info("rkey: bind=" + rk + " R=" + Input.GetKeyDown(KeyCode.R)
+                        + " focus=" + focus + " open=" + (wv != null && wv.activeSelf)
+                        + " uiOpen=" + ReplayPlugin.UiOpen);
+                }
+                catch { }
+            }
+        }
+
+        internal static class ReplayWoundViewProbe
+        {
+            static int _logs;
+
+            static void Prefix(PlayerCamera __instance, bool sound)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || _logs >= 20) return;
+                    _logs++;
+                    var b = __instance != null ? __instance.body : null;
+                    var wv = __instance != null ? __instance.woundView : null;
+                    ReplayLog.Info("woundview: alive=" + (b != null && b.alive) + " conscious=" + (b != null && b.conscious)
+                        + " open=" + (wv != null && wv.activeSelf)
+                        + " isShell=" + (b != null && ReplayMode.IsShellBody(b))
+                        + " cutscene=" + (WorldGeneration.world != null && WorldGeneration.world.cutsceneActive)
+                        + " radial=" + __instance.radialOpen
+                        + " crafting=" + (__instance.craftingPanel != null && __instance.craftingPanel.activeSelf)
+                        + " mainView=" + (__instance.mainView != null && __instance.mainView.activeSelf));
+                }
+                catch { }
+            }
+
+            static void Postfix(PlayerCamera __instance)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || _logs >= 40) return;
+                    var wv = __instance != null ? __instance.woundView : null;
+                    ReplayLog.Info("woundview-result: open=" + (wv != null && wv.activeSelf));
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>记下 Talk(lines, limb) 的 limb，供 &lt;limb&gt; 替换用（感染/残废台词是特定部位）。</summary>
+        [HarmonyPatch(typeof(Talker), "Talk", new Type[] { typeof(System.Collections.Generic.List<string>), typeof(Limb), typeof(bool), typeof(bool) })]
+        internal static class ReplayTalkerLimbHint
+        {
+            static void Prefix(Talker __instance, Limb limb)
+            {
+                try { if (limb != null) ReplayTalkerRecord.RememberLimb(__instance, limb); } catch { }
+            }
+        }
+
         internal static class Unicast
         {
             static MethodBase TargetMethod() => Find("Server_SendTo", ps =>
@@ -140,13 +222,18 @@ namespace Together.Replay
                         return true;
                     }
 
-                    int real = 0, fake = 0;
+                    // 非 IList（IEnumerable / IReadOnlyList）没法就地改：重建一份去掉假 id 的列表。
+                    // 关键：只"数"不改会让假 id 一起交给 transport → UNKNOWN PLAYER → 整轮广播抛异常，
+                    // 真玩家因此收不到包，10 秒后超时掉线（见 HANDOVER 6.14）。
+                    var keep = new List<knetid>();
                     foreach (var v in list)
                     {
-                        if (v is knetid k && (ushort)k == ReplayPlugin.FakeClientId) fake++;
-                        else real++;
+                        if (!(v is knetid k)) continue;
+                        if (ReplayPlugin.InjectFakeClient && (ushort)k == ReplayPlugin.FakeClientId) continue;
+                        keep.Add(k);
                     }
-                    if (fake > 0 && real == 0) return false;
+                    if (keep.Count == 0) return false;
+                    __args[2] = keep;
                 }
                 return true;
             }
@@ -216,13 +303,15 @@ namespace Together.Replay
 
                 if (ReplayPlugin.InjectFakeClient && __args[1] is System.Collections.IEnumerable list)
                 {
-                    int real = 0, fake = 0;
+                    var keep = new List<knetid>();
                     foreach (var v in list)
                     {
-                        if (v is knetid k && (ushort)k == ReplayPlugin.FakeClientId) fake++;
-                        else real++;
+                        if (!(v is knetid k)) continue;
+                        if ((ushort)k == ReplayPlugin.FakeClientId) continue;
+                        keep.Add(k);
                     }
-                    if (fake > 0 && real == 0) return false;
+                    if (keep.Count == 0) return false;
+                    __args[1] = keep;
                 }
                 return true;
             }
@@ -239,6 +328,312 @@ namespace Together.Replay
                 return m;
             }
             static void Prefix() => ReplayRecorder.OnBeforeServerTick();
+        }
+
+        /// <summary>
+        /// 回放期间禁止解锁成就。
+        ///
+        /// 原版只在"玩家打了作弊指令"时置 `SteamManager.disableAchievements`（见 `ConsoleScript.CheckForCheats`）。
+        /// 回放既不是作弊指令也不是正常游玩，但它会把录像里的所有事件重放一遍
+        /// （击杀 Thornback、通关、各种条件成就），于是**看录像也能刷成就**。
+        /// 这里在回放期间临时把该标志置真，结束后还原（不惩罚玩家）。
+        /// </summary>
+        internal static class ReplayAchievementGuard
+        {
+            static readonly System.Reflection.FieldInfo Field =
+                typeof(SteamManager).GetField("disableAchievements",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+
+            static bool Get() { try { return Field != null && (bool)Field.GetValue(null); } catch { return false; } }
+            static void Set(bool v) { try { Field?.SetValue(null, v); } catch { } }
+
+            static bool _saved, _prev, _logged;
+
+            /// <summary>玩家自己用了作弊指令（原版 CheckForCheats 被调用）——那种情况不能替他把惩罚还原。</summary>
+            internal static bool PlayerCheated;
+
+            internal static bool DisabledNow { get { try { return Field != null && (bool)Field.GetValue(null); } catch { return false; } } }
+            internal static int BlockedCount;
+
+            [HarmonyPatch(typeof(ConsoleScript), "CheckForCheats")]
+            internal static class CheatWatch
+            {
+                static void Prefix() { PlayerCheated = true; ReplayLog.Info("replay: 检测到玩家作弊指令（成就会保持关闭）"); }
+            }
+
+            /// <summary>
+            /// **不再改写 `SteamManager.disableAchievements`。**
+            ///
+            /// 早先版本在回放期间把它置真、结束再还原，看起来很干净，但 Together 会把这个字段
+            /// 当成"本局作弊了"的可信标记：
+            ///   - `AchievementBreakSync.Server_Broadcast` 会把它广播给**联机大厅里的所有人**；
+            ///   - `SavesystemPatch` 会把它写进存档头（`CHEATED`），之后每次读档都禁用成就；
+            ///   - `SaveSystem.TryLoadGame` 读到 `cheatedSave` 就置真并弹警告。
+            /// 换句话说：只要在联机时看一次录像，队友和存档都会被打上"作弊"烙印——比原 bug 更糟。
+            ///
+            /// 所以只保留"拦截解锁调用"这一层（不改任何状态，退出回放无副作用）。
+            /// </summary>
+            public static void Enforce()
+            {
+                // 故意留空：历史上这里改过 disableAchievements，见上面的说明。
+            }
+
+            /// <summary>
+            /// 游戏/模组正常的解锁入口。回放中拦下并**打日志**——这条日志就是验证手段：
+            /// 哪怕成就早就拿满、Steam 那边不会再变，只要看得到 "拦截成就尝试 X"，
+            /// 就说明这条路径确实被挡住了（不然它会直接进 UnlockAchievement）。
+            /// </summary>
+            [HarmonyPatch(typeof(SteamManager), "TryUnlockAchievement")]
+            internal static class BlockTryUnlock
+            {
+                static bool Prefix(string type)
+                {
+                    if (!ReplayPump.IsActive) return true;
+                    BlockedCount++;
+                    ReplayLog.Info("replay: 拦截成就尝试 " + type + "（回放中不解锁）");
+                    return false;
+                }
+            }
+
+            /// <summary>直接调 `UnlockAchievement` 的路径不看标志位，单独拦一道。</summary>
+            [HarmonyPatch(typeof(SteamManager), "UnlockAchievement")]
+            internal static class BlockDirectUnlock
+            {
+                static bool Prefix(string type)
+                {
+                    if (!ReplayPump.IsActive) return true;
+                    ReplayLog.Info("replay: 拦截成就解锁 " + type + "（直接调用路径）");
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 结局（第 11 层）会强制自毁"有芯片"的玩家：
+        /// `ConcurrentEndings` 里 `if (ScientistDead && !LocalChipDetonateStarted) PlayerCamera.main.StartSelfDestruct()`。
+        /// 回放里的空壳是假玩家，被这条规则炸掉之后就没有本地身体了（镜头/观战全废）。
+        /// 两个入口都拦：StartSelfDestruct（不让播）+ IsUnchipped（让 chipped 分支直接跳过空壳）。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class ReplayEndingGuard
+        {
+            static MethodBase TargetMethod() => AccessTools.Method(typeof(PlayerCamera), "StartSelfDestruct");
+            static bool Prepare() => TargetMethod() != null;
+
+            static bool Prefix()
+            {
+                if (!ReplayPump.IsActive) return true;
+                ReplayLog.Info("replay: 跳过本地自毁序列（结局固定会炸 chipped 玩家，空壳不参与）");
+                return false;
+            }
+        }
+
+        /// <summary>回放中把本地空壳当"无芯片"看待，结局 / 任务 / 随行判定都不会点名它。</summary>
+        [HarmonyPatch(typeof(ScavPlayer), nameof(ScavPlayer.IsUnchipped))]
+        internal static class ShellUnchipped
+        {
+            static void Postfix(ScavPlayer __instance, ref bool __result)
+            {
+                if (__result || __instance == null) return;
+                try
+                {
+                    if (ReplayPump.IsActive && __instance == ScavPlayer.LocalPlayer) __result = true;
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// 假身不跑 `Body.HandleVisuals`：这个函数每帧根据身体状态/物种把
+        /// `radGlow`（Light2D）的强度写回去，我们关一次它写一次，所以会一直发光。
+        /// 直接把整段视觉更新跳掉，比反复关灯稳。
+        /// </summary>
+        [HarmonyPatch(typeof(Body), "HandleVisuals")]
+        internal static class ShellVisualsBlock
+        {
+            static bool Prefix(Body __instance)
+            {
+                try
+                {
+                    if (ReplayPump.IsActive && ReplayMode.IsShell(__instance)) return false;
+                }
+                catch { }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 假身不跑 `Body.HandleBody`：这一层是身体的模拟（体温、血压、饥饿、意识、疼痛…），
+        /// 回放里假身根本不该参与模拟 —— 不跳过的话玩家面板上会看到它在"体温上升/掉血"，
+        /// 甚至被喂食、摔伤。跳过之后它就是一个纯粹的位置锚点。
+        /// </summary>
+        [HarmonyPatch(typeof(Body), "HandleBody")]
+        internal static class ShellBodyFreeze
+        {
+            static bool Prefix(Body __instance)
+            {
+                try
+                {
+                    // 自由漫游时**放行**：游戏的 noclip 靠 `Body.HandleBody` 从输入组件算出 `moveDir`，
+                    // 挡住它 moveDir 就永远是 0，WASD 推不动假身。状态由 ResetShellState 每帧拉回默认。
+                    if (ReplayPump.IsActive && ReplayMode.IsShell(__instance) && !ReplayMode.FreeWalk) return false;
+                }
+                catch { }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 视野（视线）半径跟随相机缩放。
+        ///
+        /// 原版 <c>PlayerCamera.HandleLineOfSight</c> 把射线长度写死成 50 格，而 <c>VisionMask</c>
+        /// 再把每个命中点往外扩 <c>farDistance = 50</c> 连成一张黑色网格。默认视野（ortho 22.5，
+        /// 半对角 ≈ 46 格）刚好被它盖住；相机一拉远，可见范围整圈越过这条线，屏幕上就出现
+        /// 「以玩家为中心、跟屏幕一起走」的黑框——那不是区块、不是 UI，是视线网格。
+        ///
+        /// 这里在相机确实拉远时替原版跑同一套射线，只把距离换成按视野半对角算；
+        /// 默认视野（want ≤ 55）仍然交还原版，并把 <c>farDistance</c> 还原成 50。
+        /// </summary>
+        [HarmonyPatch(typeof(PlayerCamera), "HandleLineOfSight")]
+        internal static class VisionFollowZoom
+        {
+            /// <summary>原版写死的射线长度 / VisionMask 外扩距离。</summary>
+            const float VanillaDistance = 50f;
+
+            // 原版方法开头那段"声音炮警告"用的是私有字段，反射读写
+            static readonly FieldInfo WarnTime = AccessTools.Field(typeof(PlayerCamera), "soundCannonWarnTime");
+            static readonly FieldInfo WarnPos = AccessTools.Field(typeof(PlayerCamera), "soundCannonPos");
+            static int _logs;
+
+            static bool Prefix(PlayerCamera __instance)
+            {
+                try
+                {
+                    var cam = Camera.main;
+                    var world = WorldGeneration.world;
+                    if (cam == null || world == null || __instance == null) return true;
+                    if (__instance.body == null || __instance.LOSHole == null) return true;
+                    // 视线系统关着时原版还有"炮塔警告淡出"，整段交还原版
+                    if (!WorldGeneration.lineOfSightEnabled) return true;
+
+                    // 视野半对角 + 10% 余量：默认 22.5/16:9 ≈ 50.5（交还原版），拉到 45 ≈ 100
+                    float halfDiag = cam.orthographicSize * Mathf.Sqrt(1f + cam.aspect * cam.aspect);
+                    float want = Mathf.Clamp(halfDiag * 1.1f, VanillaDistance, 400f);
+
+                    if (want <= VanillaDistance + 5f)
+                    {
+                        var vm0 = __instance.LOSHole.GetComponent<VisionMask>();
+                        if (vm0 != null && !Mathf.Approximately(vm0.farDistance, VanillaDistance))
+                            vm0.farDistance = VanillaDistance;
+                        return true;
+                    }
+
+                    var vm = __instance.LOSHole.GetComponent<VisionMask>();
+                    if (vm == null) return true;   // 没有 VisionMask 实例（回放里见过）→ 交还原版
+
+                    SoundCannonWarn(__instance);
+
+                    float res = Mathf.Max(8f, PlayerCamera.lineOfSightRes);
+                    Vector2 origin = __instance.body.transform.position;
+                    var list = new List<Vector2>();
+                    for (int i = 0; i < (int)res; i++)
+                    {
+                        float f = (float)i / res * Mathf.PI * 2f;
+                        Vector2 end = origin + new Vector2(Mathf.Cos(f), Mathf.Sin(f)) * want;
+                        Vector2 hit = end;
+                        Vector2 entry;
+                        float dist;
+                        if (world.Linecast(origin, end, out entry, out dist)) hit = entry;
+                        if (list.Count > 0 && list[list.Count - 1] == hit) continue;
+                        list.Add(hit);
+                    }
+
+                    vm.farDistance = want;
+                    vm.UpdateMask(origin, list);
+
+                    if (_logs++ < 6)
+                        ReplayLog.Info("replay: 视野半径 " + want.ToString("0")
+                            + "（ortho=" + cam.orthographicSize.ToString("0.0")
+                            + " aspect=" + cam.aspect.ToString("0.00") + "，原版 " + VanillaDistance + "）");
+                    return false;
+                }
+                catch { return true; }   // 出错就退回原版，别把视线系统搞死
+            }
+
+            /// <summary>原版方法开头那段"声音炮警告"（淡出 + 指方向），照抄，字段私有只能反射。</summary>
+            static void SoundCannonWarn(PlayerCamera pc)
+            {
+                try
+                {
+                    float t = (WarnTime != null ? (float)WarnTime.GetValue(pc) : 0f) - Time.deltaTime;
+                    if (WarnTime != null) WarnTime.SetValue(pc, t);
+                    var sprite = pc.soundCannonWarn;
+                    if (sprite == null) return;
+                    if (t > 0f)
+                    {
+                        float r = t * 0.2f;
+                        sprite.color = Color.Lerp(sprite.color,
+                            new Color(1f, r, r, 0.3f + (1f - t * 0.2f) * 0.7f), Time.deltaTime * 8f);
+                        Vector2 pos = WarnPos != null ? (Vector2)WarnPos.GetValue(pc) : Vector2.zero;
+                        Vector2 dir = (pos - (Vector2)pc.body.transform.position).normalized;
+                        sprite.transform.eulerAngles = new Vector3(0f, 0f, Vector2.SignedAngle(Vector2.down, dir));
+                    }
+                    else
+                    {
+                        sprite.color = Color.Lerp(sprite.color, Color.clear, Time.deltaTime * 8f);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// 诊断：LiteNetLib 断开连接时把真实原因写进我们的日志。
+        /// 模组自己的 `OnPeerDisconnected` 只在 `log.l` 里打，很多时候看不到；
+        /// 10 秒一掉正好等于 NetManager.DisconnectTimeout=10000，所以需要 Reason
+        /// （Timeout / ConnectionFailed / RemoteConnectionClose）来判断是网络还是协议。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class PeerDisconnectLog
+        {
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("Together.TransportLiteNetLib");
+                if (t == null) return null;
+                // 显式接口实现：元数据里叫 "INetEventListener.OnPeerDisconnected"，不能按短名找
+                foreach (var m in AccessTools.GetDeclaredMethods(t))
+                    if (m.Name.EndsWith("OnPeerDisconnected", StringComparison.Ordinal)) return m;
+                return null;
+            }
+            static bool Prepare() => TargetMethod() != null;
+
+            static void Postfix(object[] __args)
+            {
+                try
+                {
+                    var peer = __args != null && __args.Length > 0 ? __args[0] : null;
+                    string id = "?";
+                    try { id = (peer?.GetType().GetProperty("Id")?.GetValue(peer) ?? "?").ToString(); } catch { }
+
+                    // DisconnectInfo 是个结构体，ToString() 不会显示字段，得逐个读
+                    string reason = "?", sock = "?", extra = "-";
+                    if (__args != null && __args.Length > 1 && __args[1] != null)
+                    {
+                        var t = __args[1].GetType();
+                        try { reason = (t.GetField("Reason")?.GetValue(__args[1]) ?? "?").ToString(); } catch { }
+                        try { sock = (t.GetField("SocketErrorCode")?.GetValue(__args[1]) ?? "?").ToString(); } catch { }
+                        try
+                        {
+                            var ad = t.GetField("AdditionalData")?.GetValue(__args[1]);
+                            if (ad != null) extra = (ad.GetType().GetProperty("RawData")?.GetValue(ad) as byte[])?.Length.ToString() ?? "0";
+                        }
+                        catch { }
+                    }
+
+                    ReplayLog.Warn("transport: 对端断开 peer=" + id + " reason=" + reason + " sock=" + sock + " extraLen=" + extra);
+                }
+                catch { }
+            }
         }
 
         /// <summary>回放期间禁止游戏自己 ShutdownReset。</summary>
@@ -709,6 +1104,482 @@ namespace Together.Replay
             }
         }
 
+
+        /// <summary>
+        /// 相机云台（假身）不吃左键攻击：只拦假身自己，不拦输入——
+        /// 鼠标点击照常给 UI / 交互用，真实身体也不受影响。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class ShellNoAttack
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                var a = AccessTools.Method(typeof(Body), "Attack",
+                    new[] { typeof(AttackInfo), typeof(int) });
+                if (a != null) yield return a;
+                var u = AccessTools.Method(typeof(Body), "UseItemInHand");
+                if (u != null) yield return u;
+                var d = AccessTools.Method(typeof(Body), "DoUnarmedAttack");
+                if (d != null) yield return d;
+            }
+
+            static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
+
+            static bool Prefix(Body __instance)
+            {
+                return !ReplayMode.IsShellBody(__instance);
+            }
+        }
+
+
+        /// <summary>假身（相机云台）不许说话：Talker.Talk 的所有重载直接跳过。</summary>
+        [HarmonyPatch]
+        internal static class ShellNoTalk
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                foreach (var m in typeof(Talker).GetMethods(
+                             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                             | System.Reflection.BindingFlags.NonPublic))
+                {
+                    if (m.Name == "Talk") yield return m;
+                }
+            }
+
+            static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
+
+            static bool Prefix(Talker __instance)
+            {
+                try { return !ReplayMode.IsShellBody(__instance != null ? __instance.body : null); }
+                catch { return true; }
+            }
+        }
+
+
+        /// <summary>诊断：回放里身体出生/站立时，它身上 SpriteRenderer 的开/关数量。</summary>
+        [HarmonyPatch(typeof(Body), "Start")]
+        internal static class BodySpawnRenderProbe
+        {
+            static void Postfix(Body __instance)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || __instance == null) return;
+                    int tot = 0, on = 0, nul = 0;
+                    foreach (var sr in __instance.GetComponentsInChildren<SpriteRenderer>(true))
+                    {
+                        if (sr == null) continue;
+                        tot++;
+                        if (sr.enabled) on++;
+                        if (sr.sprite == null) nul++;
+                    }
+                    string nm = "?";
+                    try { nm = ScavPlayer.BodyToPlayerDict != null && __instance != null ? __instance.name : nm; } catch { }
+                    ReplayLog.Info("replay: 身体出生渲染 " + nm + "#" + __instance.GetInstanceID()
+                        + " ct=" + __instance.charType + " 渲染器=" + tot + " 开=" + on + " 空sprite=" + nul);
+                }
+                catch { }
+            }
+        }
+
+        [HarmonyPatch(typeof(Body), "Stand")]
+        internal static class BodyStandRenderProbe
+        {
+            static void Postfix(Body __instance)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || __instance == null) return;
+                    int tot = 0, on = 0;
+                    foreach (var sr in __instance.GetComponentsInChildren<SpriteRenderer>(true))
+                    {
+                        if (sr == null) continue;
+                        tot++;
+                        if (sr.enabled) on++;
+                    }
+                    ReplayLog.Info("replay: 身体站立后渲染 " + __instance.name + "#" + __instance.GetInstanceID()
+                        + " 渲染器=" + tot + " 开=" + on);
+                }
+                catch { }
+            }
+        }
+
+
+        /// <summary>诊断：谁在强制 GC.Collect（回调堆栈打出来，限频 5 秒一条）。</summary>
+        [HarmonyPatch]
+        internal static class GcCollectProbe
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                var a = AccessTools.Method(typeof(System.GC), "Collect", new Type[0]);
+                if (a != null) yield return a;
+                var b = AccessTools.Method(typeof(System.GC), "Collect", new[] { typeof(int) });
+                if (b != null) yield return b;
+            }
+
+            static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
+
+            static float _next;
+
+            static void Prefix()
+            {
+                try
+                {
+                    if (Time.unscaledTime < _next) return;
+                    _next = Time.unscaledTime + 5f;
+                    var st = new System.Diagnostics.StackTrace(2, false);
+                    var sb = new System.Text.StringBuilder("gc: 强制 GC.Collect 来源");
+                    int n = 0;
+                    for (int i = 0; i < st.FrameCount && n < 6; i++)
+                    {
+                        var m = st.GetFrame(i)?.GetMethod();
+                        if (m == null) continue;
+                        sb.Append(" <- ").Append(m.DeclaringType != null ? m.DeclaringType.Name : "?").Append('.').Append(m.Name);
+                        n++;
+                    }
+                    ReplayLog.Warn(sb.ToString());
+                }
+                catch { }
+            }
+        }
+
+
+        /// <summary>诊断：统计每帧所有 Body.Update 的总耗时（卡顿时看是不是“实体洪流”）。</summary>
+        [HarmonyPatch(typeof(Body), "Update")]
+        internal static class BodyUpdateTimer
+        {
+            internal static double SumMs;
+            internal static int Count;
+            static double _t0;
+
+            [HarmonyPrefix]
+            static void Prefix() { _t0 = Time.realtimeSinceStartup; }
+
+            [HarmonyPostfix]
+            static void Postfix()
+            {
+                SumMs += (Time.realtimeSinceStartup - _t0) * 1000.0;
+                Count++;
+            }
+        }
+
+
+        /// <summary>诊断：按类名统计 Update 耗时（二分排查卡顿用，卡顿时打印耗时最高的几类）。</summary>
+        [HarmonyPatch]
+        internal static class GameUpdateTimer
+        {
+            internal static readonly System.Collections.Generic.Dictionary<string, double> Ms =
+                new System.Collections.Generic.Dictionary<string, double>(StringComparer.Ordinal);
+            internal static readonly System.Collections.Generic.Dictionary<string, int> Cnt =
+                new System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal);
+            internal static readonly System.Collections.Generic.Dictionary<string, double> Max =
+                new System.Collections.Generic.Dictionary<string, double>(StringComparer.Ordinal);
+
+            static readonly System.Collections.Generic.List<double> _stack = new System.Collections.Generic.List<double>();
+
+            static readonly string[] Names =
+            {
+                "GuardScript", "TurretScript", "BuildingEntity", "Item", "Limb", "PlayerCamera",
+                "WorldGeneration", "ScavPlayer", "NetBody", "MoodleManager", "CrystalBehaviour",
+                "LightItem", "MusicManager", "ParticleSystem", "GuardHost", "Talker", "TraderScript",
+            };
+
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                // 全量：Assembly-CSharp 里所有自己声明 Update() 的类（排除本插件）
+                // 不止 Assembly-CSharp：模组插件本身也是 MonoBehaviour（BepInEx BaseUnityPlugin），
+                // 它们的 Update 在另一个程序集里，之前没被计时。
+                var asms = AppDomain.CurrentDomain.GetAssemblies();
+                for (int ai = 0; ai < asms.Length; ai++)
+                {
+                    var asm = asms[ai];
+                    if (asm == null) continue;
+                    var an = asm.GetName().Name ?? "";
+                    if (an.StartsWith("System") || an.StartsWith("Unity") || an.StartsWith("mscorlib")
+                        || an.StartsWith("netstandard") || an.StartsWith("Mono.") || an.StartsWith("0Harmony")) continue;
+                    Type[] types = null;
+                    try { types = asm.GetTypes(); }
+                    catch (System.Reflection.ReflectionTypeLoadException rtle)
+                    {
+                        // 模组程序集可能有依赖缺失的类型：GetTypes 整体抛异常时，用能加载的那部分
+                        types = rtle.Types;
+                    }
+                    catch { continue; }
+                    for (int i = 0; i < types.Length; i++)
+                    {
+                        var t = types[i];
+                        if (t == null || !t.IsClass || t.IsAbstract || t.ContainsGenericParameters) continue;
+                        var ns = t.Namespace ?? "";
+                        if (ns.StartsWith("Together.Replay", StringComparison.Ordinal)) continue;
+                        if (t.Name.StartsWith("<")) continue;
+                        MethodInfo m = null;
+                        try
+                        {
+                            m = t.GetMethod("Update",
+                                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                                | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly,
+                                null, Type.EmptyTypes, null);
+                        }
+                        catch { }
+                        if (m == null || m.ReturnType != typeof(void)) continue;
+                        yield return m;
+                    }
+                }
+            }
+
+            static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
+
+            static void Prefix()
+            {
+                try { _stack.Add(Time.realtimeSinceStartup); } catch { }
+            }
+
+            static void Postfix(MethodBase __originalMethod)
+            {
+                try
+                {
+                    if (_stack.Count == 0) return;
+                    double t0 = _stack[_stack.Count - 1];
+                    _stack.RemoveAt(_stack.Count - 1);
+                    string key = __originalMethod != null && __originalMethod.DeclaringType != null
+                        ? __originalMethod.DeclaringType.Name : "?";
+                    double ms = (Time.realtimeSinceStartup - t0) * 1000.0;
+                    double cur; Ms.TryGetValue(key, out cur); Ms[key] = cur + ms;
+                    int c; Cnt.TryGetValue(key, out c); Cnt[key] = c + 1;
+                    double mx; Max.TryGetValue(key, out mx); if (ms > mx) Max[key] = ms;
+                }
+                catch { }
+            }
+
+            internal static string Report()
+            {
+                try
+                {
+                    var list = new System.Collections.Generic.List<string>(Max.Keys);
+                    list.Sort((a, b) => { double x, y; Max.TryGetValue(a, out x); Max.TryGetValue(b, out y); return y.CompareTo(x); });
+                    var sb = new System.Text.StringBuilder("updMax:");
+                    int n = 0;
+                    foreach (var k in list)
+                    {
+                        if (n++ >= 5) break;
+                        double mx; Max.TryGetValue(k, out mx);
+                        int c; Cnt.TryGetValue(k, out c);
+                        double sum; Ms.TryGetValue(k, out sum);
+                        sb.Append(' ').Append(k).Append("=max").Append(mx.ToString("0.0")).Append("ms/sum")
+                          .Append(sum.ToString("0.0")).Append("ms/").Append(c).Append('次');
+                    }
+                    Ms.Clear(); Cnt.Clear(); Max.Clear();
+                    return sb.ToString();
+                }
+                catch { return "upd:?"; }
+            }
+        }
+
+
+        /// <summary>调试：回放期间跳过液体模拟/渲染（验证 2 秒卡顿是否来自液体）。</summary>
+        [HarmonyPatch]
+        internal static class FluidSkipProbe
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                var t = typeof(FluidManager);
+                var u = AccessTools.Method(t, "Update");
+                if (u != null) yield return u;
+                var f = AccessTools.Method(t, "FixedUpdate");
+                if (f != null) yield return f;
+            }
+
+            static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
+
+            static bool Prefix()
+            {
+                return !(ReplayPlugin.DisableFluidInReplay && ReplayPump.IsActive);
+            }
+        }
+
+        /// <summary>调试：回放期间跳过 ChunkScript 的 Update（验证 2 秒卡顿是否来自瓦片/区块）。</summary>
+        [HarmonyPatch]
+        internal static class ChunkScriptSkipProbe
+        {
+            static MethodBase TargetMethod() => AccessTools.Method(typeof(ChunkScript), "Update");
+
+            static bool Prepare() => TargetMethod() != null;
+
+            static bool Prefix()
+            {
+                return !(ReplayPlugin.DisableChunkScriptInReplay && ReplayPump.IsActive);
+            }
+        }
+
+
+        /// <summary>调试：回放期让模组的“远程布娃娃”补丁失效（强制走原版 FixedUpdate）。</summary>
+        [HarmonyPatch]
+        internal static class ModRemoteRagdollOff
+        {
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("Together.Body_FixedUpdate_RemoteRagdoll");
+                return t == null ? null : AccessTools.Method(t, "Prefix");
+            }
+
+            static bool Prepare() => TargetMethod() != null;
+
+            static bool Prefix(ref bool __result)
+            {
+                if (ReplayPlugin.DisableModRemoteRagdoll && ReplayPump.IsActive)
+                {
+                    __result = true;   // 让原版 FixedUpdate 正常跑
+                    return false;      // 跳过模组那段
+                }
+                return true;
+            }
+        }
+
+
+        /// <summary>诊断：模组 Net.DoUpdate（含 Transport.Update 与 LES 更新）单次超过 30ms 时记一条。</summary>
+        [HarmonyPatch]
+        internal static class ModNetUpdateTimer
+        {
+            internal static double TransportMs, LesMs, ServerMs, FlushMs;
+            static bool __skip => ReplayPlugin.SkipNetDoUpdate && ReplayPump.IsActive;
+
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("Together.Net");
+                return t == null ? null : AccessTools.Method(t, "DoUpdate");
+            }
+
+            static bool Prepare() => TargetMethod() != null;
+
+            static bool Prefix(out double __state)
+            {
+                __state = Time.realtimeSinceStartup;
+                if (ReplayPlugin.SkipNetAfterSec > 0f && ReplayPump.IsActive
+                    && ReplayPump.PositionMs >= (uint)(ReplayPlugin.SkipNetAfterSec * 1000f))
+                {
+                    if (!__cutLogged)
+                    {
+                        __cutLogged = true;
+                        ReplayLog.Warn("net: 已在回放 t=" + ReplayPlugin.SkipNetAfterSec + "s 掐断 Net.DoUpdate");
+                    }
+                    return false;
+                }
+                return !__skip;
+            }
+
+            static bool __cutLogged;
+
+            static void Postfix(double __state)
+            {
+                try
+                {
+                    double ms = (Time.realtimeSinceStartup - __state) * 1000.0;
+                    if (ms > 30.0)
+                    {
+                        ReplayLog.Warn("net: DoUpdate=" + ms.ToString("0.0") + "ms"
+                            + " transport=" + TransportMs.ToString("0.0")
+                            + " les=" + LesMs.ToString("0.0")
+                            + " server=" + ServerMs.ToString("0.0"));
+                    }
+                    TransportMs = LesMs = ServerMs = 0;
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>诊断：模组 2 秒一次的 ScavMultiplayer.Update2s 耗时。</summary>
+        [HarmonyPatch]
+        internal static class ModUpdate2sTimer
+        {
+            static MethodBase TargetMethod()
+            {
+                // 5.5.6 里这个 partial class 的名字是 Together.Multiplayer（旧版曾叫 ScavMultiplayer）
+                var t = AccessTools.TypeByName("Together.Multiplayer") ?? AccessTools.TypeByName("Together.ScavMultiplayer");
+                return t == null ? null : AccessTools.Method(t, "Update2s");
+            }
+
+            static bool Prepare() => TargetMethod() != null;
+
+            static void Prefix(out double __state) { __state = Time.realtimeSinceStartup; }
+
+            static void Postfix(double __state)
+            {
+                try
+                {
+                    double ms = (Time.realtimeSinceStartup - __state) * 1000.0;
+                    if (ms > 5.0) ReplayLog.Warn("net: Update2s " + ms.ToString("0.0") + "ms");
+                }
+                catch { }
+            }
+        }
+
+
+        /// <summary>诊断：把 Net.DoUpdate 拆开——传输层 vs LES 客户端管理器，各自超过 20ms 记一条。</summary>
+        [HarmonyPatch]
+        internal static class NetSubStepTimer
+        {
+            static readonly string[] Names =
+            {
+                "Together.TransportLiteNetLib", "Together.TransportSteamworks",
+                "LiteEntitySystem.ClientEntityManager",
+            };
+
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                foreach (var n in Names)
+                {
+                    Type t = null;
+                    try { t = AccessTools.TypeByName(n); } catch { }
+                    if (t == null) continue;
+                    MethodBase m = null;
+                    try { m = AccessTools.Method(t, "Update", new Type[0]); } catch { }
+                    if (m != null) yield return m;
+                    // 显式接口实现（TransportLiteNetLib 是 "NetTransportBase.Update"），
+                    // 以及 Steam 的 UpdateOneSecond
+                    MethodInfo[] all = null;
+                    try { all = t.GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly); } catch { }
+                    if (all != null)
+                    {
+                        foreach (var mm in all)
+                        {
+                            if (mm == null || mm.GetParameters().Length != 0) continue;
+                            if (mm.Name == "Update" || mm.Name.EndsWith(".Update") || mm.Name == "UpdateOneSecond")
+                                yield return mm;
+                        }
+                    }
+                }
+            }
+
+            static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
+
+            static bool Prefix(MethodBase __originalMethod, out double __state)
+            {
+                __state = Time.realtimeSinceStartup;
+                if (ReplayPlugin.SkipLesClientUpdate && ReplayPump.IsActive
+                    && __originalMethod != null && __originalMethod.DeclaringType != null
+                    && __originalMethod.DeclaringType.Name == "ClientEntityManager")
+                    return false;
+                return true;
+            }
+
+            static void Postfix(MethodBase __originalMethod, double __state)
+            {
+                try
+                {
+                    double ms = (Time.realtimeSinceStartup - __state) * 1000.0;
+                    string n = __originalMethod != null && __originalMethod.DeclaringType != null
+                        ? __originalMethod.DeclaringType.Name : "?";
+                    if (n == "ClientEntityManager") ModNetUpdateTimer.LesMs = ms;
+                    else ModNetUpdateTimer.ServerMs = ms;
+                }
+                catch { }
+            }
+        }
+
+
+        // 2026-12-01 晚：回放期禁用世界悬浮提示的补丁已撤（用户要求恢复功能）。
+        // 代价是第一次弹出提示时 GlobalDark 会重排一次 TMP 扭曲文本（单帧 ~96ms），属一次性开销。
+
         /// <summary>诊断：录制期间都实例化了哪些预制体（找守卫血效的名字）。</summary>
         [HarmonyPatch]
         internal static class InstantiateNameProbe
@@ -902,6 +1773,8 @@ namespace Together.Replay
                 if (stop != null) yield return stop;
                 var drone = AccessTools.Method(typeof(MusicManager), "StopDrone", new[] { typeof(int) });
                 if (drone != null) yield return drone;
+                var startDrone = AccessTools.Method(typeof(MusicManager), "StartDrone", new[] { typeof(int) });
+                if (startDrone != null) yield return startDrone;
             }
 
             static bool Prepare() { foreach (var _ in TargetMethods()) return true; return false; }
@@ -914,6 +1787,8 @@ namespace Together.Replay
                     if (__originalMethod.Name == "StopSong") { ReplayRecorder.MusicStop(); return; }
                     if (__originalMethod.Name == "StopDrone" && __args != null && __args.Length > 0 && __args[0] is int idx)
                         ReplayRecorder.DroneStop(idx);
+                    else if (__originalMethod.Name == "StartDrone" && __args != null && __args.Length > 0 && __args[0] is int idx2)
+                        ReplayRecorder.DroneStart(idx2);
                 }
                 catch { }
             }
@@ -1597,6 +2472,14 @@ namespace Together.Replay
         [HarmonyPatch]
         internal static class InputBlockAxis
         {
+            static int _stickLogs;
+            static void LogStick(float x, float y)
+            {
+                if (_stickLogs++ % 180 != 0) return;
+                ReplayLog.Info("replay: 摇杆注入 X=" + x.ToString("0.00") + " Y=" + y.ToString("0.00")
+                    + " 漫游=" + ReplayMode.FreeWalk);
+            }
+
             static IEnumerable<MethodBase> TargetMethods()
             {
                 var t = typeof(UnityEngine.Input);
@@ -1606,8 +2489,18 @@ namespace Together.Replay
                 if (b != null) yield return b;
             }
 
-            static bool Prefix(ref float __result)
+            static bool Prefix(string __0, ref float __result)
             {
+                // 自由漫游：把左摇杆喂给游戏自己的 noclip（它读的就是这两个轴）
+                if (ReplayMode.FreeWalk && __0 != null)
+                {
+                    float x, y;
+                    if (ReplayPadHid.TryStick(out x, out y))
+                    {
+                        if (__0 == "Horizontal") { __result = x; LogStick(x, y); return false; }
+                        if (__0 == "Vertical") { __result = y; return false; }
+                    }
+                }
                 if (!ReplayPlugin.InputBlocked && !ReplayPlugin.UiOpen) return true;
                 __result = 0f;
                 return false;
@@ -1639,25 +2532,10 @@ namespace Together.Replay
             }
         }
 
-        /// <summary>冻结鼠标位置：鼠标在屏幕上游走会给角色朝向/动作输入。</summary>
-        [HarmonyPatch]
-        internal static class InputBlockMousePos
-        {
-            static MethodBase TargetMethod()
-            {
-                return typeof(UnityEngine.Input).GetProperty("mousePosition", BindingFlags.Public | BindingFlags.Static)?.GetGetMethod();
-            }
-
-            static bool Prepare() => TargetMethod() != null;
-
-            static bool Prefix(ref Vector3 __result)
-            {
-                if (!ReplayPlugin.InputBlocked) return true;
-                // 返回屏幕中心：角色朝向稳定，不再跟随鼠标
-                __result = new Vector3(Screen.width * 0.5f, Screen.height * 0.5f, 0f);
-                return false;
-            }
-        }
+        /// <summary>
+        /// 鼠标位置**不屏蔽**（2026-11-29 用户要求：只屏蔽运动，鼠标和其他操作照常）。
+        /// 以前这里把 mousePosition 钉在屏幕中心，导致回放里没法瞄准/点 UI。
+        /// </summary>
 
         [HarmonyPatch]
         internal static class InputBlockKeys
@@ -1666,9 +2544,13 @@ namespace Together.Replay
             {
                 var t = typeof(UnityEngine.Input);
                 var k = t.GetMethod("GetKey", new[] { typeof(KeyCode) });
+                var kd = t.GetMethod("GetKeyDown", new[] { typeof(KeyCode) });
+                var ku = t.GetMethod("GetKeyUp", new[] { typeof(KeyCode) });
                 var m = t.GetMethod("GetMouseButton", new[] { typeof(int) });
                 var md = t.GetMethod("GetMouseButtonDown", new[] { typeof(int) });
                 if (k != null) yield return k;
+                if (kd != null) yield return kd;
+                if (ku != null) yield return ku;
                 if (m != null) yield return m;
                 if (md != null) yield return md;
             }
@@ -1684,17 +2566,150 @@ namespace Together.Replay
                     return false;
                 }
 
-                if (!ReplayPlugin.InputBlocked) return true;
-
-                if (__args != null && __args.Length == 1 && __args[0] is KeyCode kc)
+                // 2026-12-02：回放期间手柄按键**只归我们用**。游戏自己也读手柄（角色跳跃/攻击等），
+                // 不挡的话按 A/B/X/Y 会同时触发角色动作。键盘/鼠标仍然一律放行（只屏蔽运动的老规矩不变）。
+                if (__args != null && __args.Length == 1 && __args[0] is KeyCode jk
+                    && (int)jk >= (int)KeyCode.JoystickButton0 && (int)jk <= (int)KeyCode.Joystick8Button19
+                    && ReplayView.ShouldBlockPadKey((int)jk - (int)KeyCode.JoystickButton0))
                 {
-                    int code = (int)kc;
-                    if (code >= (int)KeyCode.F1 && code <= (int)KeyCode.F12) return true;  // 放行热键
-                    if (ReplayKeys.IsOurKey(kc)) return true;                              // 改键后的热键也要放行
+                    __result = false;
+                    return false;
                 }
-                __result = false;
-                return false;
+
+                // 2026-11-29 用户要求：**只屏蔽运动**。键盘/鼠标一律放行，
+                // 运动由 InputBlockAxis（GetAxis）和 InputBlockCollect（输入包）挡住。
+                return true;
             }
+        }
+
+        /// <summary>回放时在屏幕材质算完之后强写参数（排查黑暗遮罩用；5.5.6 里方法可能改名，找不到就跳过）。</summary>
+        [HarmonyPatch]
+        internal static class ScreenShaderOverride
+        {
+            static MethodBase TargetMethod() => AccessTools.Method(typeof(PlayerCamera), "HandleScreenShaders");
+            static bool Prepare() => TargetMethod() != null;
+            static void Postfix(PlayerCamera __instance) { ReplayView.ApplyScreenOverrides(__instance); }
+        }
+
+        /// <summary>诊断：游戏写完屏幕参数后读一次，判断"没写"还是"写到别处"（默认不装）。</summary>
+        [HarmonyPatch]
+        internal static class ReplayScreenPassProbe
+        {
+            static MethodBase TargetMethod() => AccessTools.Method(typeof(PlayerCamera), "HandleScreenShaders");
+            static bool Prepare() => TargetMethod() != null;
+            static float _next;
+
+            static void Postfix(PlayerCamera __instance)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive) return;
+                    if (Time.unscaledTime < _next) return;
+                    _next = Time.unscaledTime + 2f;
+                    var t = typeof(PlayerCamera);
+                    var bf = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+                    var mat = t.GetField("mainScreenPass", bf)?.GetValue(__instance) as Material;
+                    string s2 = "mat=null";
+                    if (mat != null) s2 = mat.name + " _Pain=" + mat.GetFloat("_Pain").ToString("0.000");
+                    var pf = t.GetField("painSmooth", bf);
+                    float ps = pf != null ? (float)pf.GetValue(__instance) : -1f;
+                    ReplayLog.Info("screenpass: after HandleScreenShaders " + s2 + " painSmooth=" + ps.ToString("0.0")
+                        + " bodyAvgPain=" + (__instance.body != null ? __instance.body.averagePain.ToString("0.0") : "-"));
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>开锁等小游戏开始时会把手部精灵赋给 MinigameBase：这时抓一份（设置页的手柄面板要用）。</summary>
+        /// <summary>回放里所有身体都没有 NetBody，模组会判 HealthTargetGone 并每帧关掉伤口面板，
+        /// 所以只要回放活跃就拦下它的 CloseHealthPanel（我们自己直接改 GameObject 开关）。</summary>
+        [HarmonyPatch]
+        internal static class HealthCloseBlock
+        {
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("Together.PlayerCamera_ToggleWoundView_MultiplayerPatch");
+                return t != null ? AccessTools.Method(t, "CloseHealthPanel") : null;
+            }
+            static bool Prepare() => TargetMethod() != null;
+            static bool Prefix() => !ReplayPump.IsActive;
+        }
+
+        [HarmonyPatch]
+        internal static class MinigameHandCapture
+        {
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("MinigameBase");
+                return t == null ? null : AccessTools.Method(t, "UpdateHandSprite");
+            }
+            static bool Prepare() => TargetMethod() != null;
+            static void Postfix(Component __instance) { CaptureShown(__instance); }
+
+            /// <summary>读 handSprite（UI Image）当前的 sprite + handClicking，交给资源层缓存。</summary>
+            static void CaptureShown(Component c)
+            {
+                try
+                {
+                    var bfs = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+                    var t = c.GetType();
+                    object img = null; bool clicking = false;
+                    for (var ty = t; ty != null && (img == null); ty = ty.BaseType)
+                    {
+                        var fi = ty.GetField("handSprite", bfs);
+                        if (fi != null) img = fi.GetValue(c);
+                    }
+                    for (var ty = t; ty != null; ty = ty.BaseType)
+                    {
+                        var fc = ty.GetField("handClicking", bfs);
+                        if (fc != null) { clicking = fc.GetValue(c) is bool b && b; break; }
+                    }
+                    var image = img as UnityEngine.UI.Image;
+                    if (image == null) return;
+
+                    Sprite[] pool = null;
+                    for (var ty = t; ty != null; ty = ty.BaseType)
+                    {
+                        var fp = ty.GetField("handSprites", bfs) ?? ty.GetField("handSpritesFurless", bfs);
+                        if (fp != null) { pool = fp.GetValue(c) as Sprite[]; if (pool != null) break; }
+                    }
+                    ReplayUiAssets.CaptureHandShown(image.sprite, clicking, pool, image.rectTransform != null ? image.rectTransform.pivot : default(Vector2));
+
+                    // 整套导出一次（NKL 2026-12-04 要挑形态用）：普通版 + 无毛版都倒出来
+                    if (pool != null && pool.Length > 0)
+                    {
+                        ReplayUiAssets.DumpHandPool(pool, "pool");
+                        for (var ty2 = t; ty2 != null; ty2 = ty2.BaseType)
+                        {
+                            var ff = ty2.GetField("handSpritesFurless", bfs);
+                            var fl = ty2.GetField("handSprites", bfs);
+                            var fur = (ff != null ? ff.GetValue(c) as Sprite[] : null);
+                            var norm = (fl != null ? fl.GetValue(c) as Sprite[] : null);
+                            if (fur != null) ReplayUiAssets.DumpHandPool(fur, "furless");
+                            if (norm != null) ReplayUiAssets.DumpHandPool(norm, "normal");
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        [HarmonyPatch]
+        internal static class ChunkSleepPause
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                var t = AccessTools.TypeByName("Together.ChunkSleep");
+                if (t == null) yield break;
+                foreach (var n in new[] { "Tick", "LateFly" })
+                {
+                    var m = AccessTools.Method(t, n);
+                    if (m != null) yield return m;
+                }
+            }
+            static bool Prepare() => AccessTools.TypeByName("Together.ChunkSleep") != null;
+            static bool Prefix() => !ReplayView.SuppressChunkSleep;
         }
 
         /// <summary>纯诊断用途的补丁：默认不安装，开 Debug/Diagnostics 才挂。</summary>
@@ -1703,9 +2718,516 @@ namespace Together.Replay
             "line-fx-probe", "line-positions-probe", "sprite-probe", "instantiate-name-probe",
             "guard-publish-probe", "guard-aftersim-probe", "talk-probe",
             "guard-death-probe", "destroy-probe", "anim-layers",
+            // 2026-12-01 查卡顿时加的一批：game-update-timer 会给 Assembly-CSharp 里**所有** Update 挂计时，
+            // 每帧几千次调用都要进一次字典，属于"诊断用的重税"。默认不装，需要时开 Debug/Diagnostics。
+            "game-update-timer", "body-update-timer", "gc-collect-probe",
+            "fluid-skip-probe", "chunkscript-skip-probe", "mod-remote-ragdoll-off",
+            "mod-net-update-timer", "mod-update2s-timer", "net-substep-timer",
+            "woundview-probe", "rkey-probe", "screen-pass-probe", "climbables-debug",
         };
 
         static bool IsProbe(string name) => _probes.Contains(name);
+
+        /// <summary>
+        /// 回放里**禁止炮塔自己开火**：我们有补跑的世界生成，场景里的 TurretScript.Update 会真的
+        /// 对附近的录像玩家开火——射线命中后会 SendMessage 给被打中的东西（放建筑、引商人敌对），
+        /// 还会掉建筑耐久。录下来的射击由 `ReplayTracer` 单独重放，所以这里直接冻住自动开火逻辑。
+        /// </summary>
+        /// <summary>
+        /// 换层时模组会执行 `WorldGeneration.RegenerateWorld`（整图重建）。实测单帧 12 秒，
+        /// 回放里就是那次"假死"。打开 Playback/SkipRegenerateWorld 后直接跳过，
+        /// 靠录像里录好的地形块把新层铺出来。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class SkipRegenWorld
+        {
+            static int _logs;
+
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("Together.ClientMain");
+                return t == null ? null : AccessTools.Method(t, "ClientReceiver__Announce_RegenerateWorld");
+            }
+
+            static bool Prepare() => TargetMethod() != null;
+
+            static bool Prefix()
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive) return true;
+                    // 按 5.5.5 的顺序：换层重建交给客户端自己跑（它会等新种子 58）。
+                    // 只有配置显式打开时才跳过。
+                    if (!ReplayPlugin.SkipRegenerateWorld) return true;
+                    if (_logs++ < 5)
+                        ReplayLog.Info("replay: 跳过 RegenerateWorld（换层整图重建，避免 12 秒假死）");
+                    return false;
+                }
+                catch { }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 回放里商人会"打相机"：它把我们的本地假身当成真玩家，去 Threaten/攻击，
+        /// 而假身只是个云台。商人的真实状态由模组同步，本地不该再生成敌意。
+        /// 这里在回放期把 `TraderScript.Threaten()` 拦掉（只拦"转敌对"这个动作）。
+        /// </summary>
+                /// <summary>
+        /// 商人"见面"逻辑会给 hostility 加值（IL 里看到：手里有 gun 时 `hostility += 50`）。
+        /// 回放里假身是云台，不该触发"会面"，否则商人直接转敌对并开始近战。
+        /// </summary>
+        [HarmonyPatch(typeof(TraderScript), "MeetPlayer")]
+        internal static class TraderMeetGuard
+        {
+            static int _logs;
+
+            static bool Prefix()
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive) return true;
+                    if (_logs++ < 3) ReplayLog.Info("replay: 拦下商人 MeetPlayer（避免假身触发 hostility）");
+                    return false;
+                }
+                catch { }
+                return true;
+            }
+        }
+
+        [HarmonyPatch(typeof(TraderScript), "Threaten")]
+        internal static class TraderThreatenGuard
+        {
+            static int _logs;
+
+            static bool Prefix()
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive) return true;
+                    if (_logs++ < 5) ReplayLog.Info("replay: 拦下商人转敌对（Threaten）");
+                    return false;
+                }
+                catch { }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 回放里炮塔射击来自模组同步：`CeilingTurretHostSim.ApplyRemote(...)` → `TurretScript.Shoot`。
+        /// 在它执行期间置 `ReplayTracer.InShot`：
+        ///   · `TurretShotGuard` 放行这一枪（曳光/枪声由原版 Shoot 产生）
+        ///   · `SendMessage` / 建筑掉血 被屏蔽（不再凭空放建筑、不再引商人敌对）
+        /// 用 Prefix/Postfix 包住，Live 下不改变任何行为。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class TurretRemoteApplyScope
+        {
+            static MethodBase TargetMethod()
+            {
+                var t = AccessTools.TypeByName("Together.CeilingTurretHostSim");
+                return t == null ? null : AccessTools.Method(t, "ApplyRemote");
+            }
+
+            static bool Prepare() => TargetMethod() != null;
+
+            static bool _prev;
+
+            static void Prefix()
+            {
+                try
+                {
+                    _prev = ReplayTracer.InShot;
+                    if (ReplayPump.IsActive) ReplayTracer.InShot = true;
+                }
+                catch { }
+            }
+
+            static void Postfix()
+            {
+                try { ReplayTracer.InShot = _prev; } catch { }
+            }
+        }
+
+        /// <summary>只放行我们自己重放的射击（`ReplayTracer.InShot`），别的一律不射。</summary>
+        [HarmonyPatch(typeof(TurretScript), "Shoot")]
+        internal static class TurretShotGuard
+        {
+            static bool Prefix()
+            {
+                try { if (ReplayPump.IsActive && !ReplayTracer.InShot) return false; } catch { }
+                return true;
+            }
+        }
+
+        /// <summary>重放的射击不许通过 SendMessage 触发命中对象的逻辑（放建筑/商人敌对等）。</summary>
+        [HarmonyPatch]
+        internal static class ShotSendMessageGuard
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                foreach (var m in typeof(UnityEngine.GameObject).GetMethods())
+                    if (m.Name == "SendMessage") yield return m;
+            }
+
+            static bool Prefix()
+            {
+                try { if (ReplayTracer.InShot) return false; } catch { }
+                return true;
+            }
+        }
+
+        /// <summary>重放的射击不改建筑耐久（结构伤害本来就是 0，这里彻底挡住）。</summary>
+        [HarmonyPatch(typeof(BuildingEntity), "set_health")]
+        internal static class ShotBuildingHealthGuard
+        {
+            static bool Prefix()
+            {
+                try { if (ReplayTracer.InShot) return false; } catch { }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 诊断：世界生成的各阶段协程有没有被创建/调度。
+        /// 用来对比 live 和回放到底少了哪一步（训练场的房子/灯是在这些阶段里摆的）。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class GenProbe
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                var t = typeof(WorldGeneration);
+                string[] names =
+                {
+                    "GenerateWorld", "InstantiateWorld", "WorldPreprocess", "WorldGenerateTerrain", "WorldGenerateWorldBorders",
+                    "WorldCreateBackground", "WorldPlaceEntities", "WorldGenerateStructures", "WorldPlaceChip",
+                    "WorldPlacePlayer", "FinishWorldGeneration", "GenerateLifePods", "GenerateCollapsedPods",
+                    "GenerateDropCapsules", "PlaceCrystals", "DistributeMiniBarrels",
+                };
+                foreach (var n in names)
+                {
+                    MethodBase m = null;
+                    try { m = AccessTools.Method(t, n); } catch { }
+                    if (m != null) yield return m;
+                }
+            }
+
+            static void Prefix(MethodBase __originalMethod)
+            {
+                try
+                {
+                    ReplayLog.Info("gen: " + __originalMethod.Name + " 被创建");
+                    if (__originalMethod.Name == "WorldPlaceEntities")
+                        ReplayMode.DumpGenState(WorldGeneration.world,
+                            "gen: 生成状态[" + (ReplayPump.IsActive ? "回放" : "live") + "]");
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// 深度诊断：给 WorldGeneration 的生成类协程（GenerateWorld/InstantiateWorld/RegenerateWorld/
+        /// WorldCreateBackground/FinishWorldGeneration/WorldPlacePlayer）的 MoveNext 打点，
+        /// 打印它们当前停在哪个 state（<n>1__state），用来定位“只生成了中间一块”到底卡在哪一步。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class CoroutineProbe
+        {
+            static readonly System.Collections.Generic.List<MethodBase> _targets =
+                new System.Collections.Generic.List<MethodBase>();
+            static readonly System.Collections.Generic.Dictionary<string, int> _lastState =
+                new System.Collections.Generic.Dictionary<string, int>();
+            static readonly System.Collections.Generic.Dictionary<string, int> _logs =
+                new System.Collections.Generic.Dictionary<string, int>();
+            static readonly System.Reflection.FieldInfo _stateField = null;
+
+            static System.Reflection.FieldInfo StateFieldFor(Type t)
+            {
+                return t.GetField("<>1__state", System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            }
+
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                string[] wanted = { "Patched_GenerateWorld", "GenerateWorld", "InstantiateWorld", "RegenerateWorld",
+                    "WorldCreateBackground", "FinishWorldGeneration", "WorldPlacePlayer",
+                    "WorldPreprocess", "WorldGenerateTerrain" };
+                var all = new System.Collections.Generic.List<Type>(typeof(WorldGeneration).GetNestedTypes(
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+                try
+                {
+                    var wmp = AccessTools.TypeByName("Together.WorldMP");
+                    if (wmp != null)
+                        all.AddRange(wmp.GetNestedTypes(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+                }
+                catch { }
+                foreach (var t in all)
+                {
+                    string n = t.Name;
+                    bool hit = false;
+                    foreach (var w in wanted) if (n.IndexOf(w, StringComparison.Ordinal) >= 0) { hit = true; break; }
+                    if (!hit) continue;
+                    var m = t.GetMethod("MoveNext", System.Reflection.BindingFlags.Instance |
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+                        null, Type.EmptyTypes, null);
+                    if (m != null) _targets.Add(m);
+                }
+                return _targets;
+            }
+
+            static readonly System.Collections.Generic.Dictionary<string, int> _calls =
+                new System.Collections.Generic.Dictionary<string, int>();
+
+            static void Prefix(object __instance)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || __instance == null) return;
+                    var t = __instance.GetType();
+                    var f = StateFieldFor(t);
+                    if (f == null) return;
+                    int state = (int)f.GetValue(__instance);
+                    string key = t.Name;
+
+                    int calls;
+                    _calls.TryGetValue(key, out calls);
+                    calls++;
+                    _calls[key] = calls;
+
+                    int lastState;
+                    bool stateChanged = !_lastState.TryGetValue(key, out lastState) || lastState != state;
+                    if (stateChanged) _lastState[key] = state;
+
+                    int logged;
+                    _logs.TryGetValue(key, out logged);
+                    // 前 6 次调用 + 之后每 200 次 + 每次 state 变化，都打；用来判断协程是不是还在被推进
+                    bool log = calls <= 60 || calls % 200 == 0 || (stateChanged && logged < 90);
+                    if (!log) return;
+                    _logs[key] = logged + 1;
+                    ReplayLog.Info("replay: 协程 " + key + " 调用#" + calls + " state=" + state);
+                }
+                catch { }
+            }
+
+            /// <summary>协程结束（MoveNext 返回 false）或抛异常时各打一条，确认它是“跑完”还是“炸了/失联”。</summary>
+            static void Postfix(object __instance, ref bool __result)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive || __instance == null) return;
+                    if (!__result)
+                    {
+                        string key = __instance.GetType().Name;
+                        int c; _logs.TryGetValue("done:" + key, out c);
+                        if (c < 6)
+                        {
+                            _logs["done:" + key] = c + 1;
+                            ReplayLog.Info("replay: 协程 " + key + " 结束");
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            static Exception Finalizer(object __instance, Exception __exception)
+            {
+                try
+                {
+                    if (__exception != null && ReplayPump.IsActive && __instance != null)
+                    {
+                        string key = __instance.GetType().Name;
+                        int c; _logs.TryGetValue("exc:" + key, out c);
+                        if (c < 3)
+                        {
+                            _logs["exc:" + key] = c + 1;
+                            ReplayLog.Warn("replay: 协程 " + key + " 抛异常：" + __exception.GetType().Name + " " + __exception.Message);
+                        }
+                    }
+                }
+                catch { }
+                return __exception;
+            }
+        }
+        /// <summary>
+        /// 诊断：开局生成协程在 `Apply()` / `_InvokeOnSceneChangeOrWorldStartGenerate()` /
+        /// 反编译入口 `GenerateWorld(object)` 这三处的前后打点，确认它到底在哪一步之后失联。
+        /// 只打日志，不改任何行为。
+        /// </summary>
+        [HarmonyPatch]
+        internal static class GenFlowProbe
+        {
+            static IEnumerable<MethodBase> TargetMethods()
+            {
+                var list = new List<MethodBase>();
+                void Add(Type t, string name)
+                {
+                    if (t == null) return;
+                    var m = AccessTools.Method(t, name);
+                    if (m != null) list.Add(m);
+                }
+                Add(AccessTools.TypeByName("Together.LastBeforeGenerationState"), "Apply");
+                Add(AccessTools.TypeByName("Together.Multiplayer"), "_InvokeOnSceneChangeOrWorldStartGenerate");
+                Add(AccessTools.TypeByName("Together.WorldGeneration_GenerateWorld_MultiplayerPatch"), "GenerateWorld");
+                return list;
+            }
+
+            static readonly Dictionary<string, int> _counts = new Dictionary<string, int>();
+
+            static void Prefix(MethodBase __originalMethod)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive) return;
+                    string k = __originalMethod.DeclaringType.Name + "." + __originalMethod.Name;
+                    int c; _counts.TryGetValue(k, out c);
+                    if (c++ < 6) ReplayLog.Info("replay: 生成流程 -> " + k);
+                    _counts[k] = c;
+                }
+                catch { }
+            }
+
+            static void Postfix(MethodBase __originalMethod)
+            {
+                try
+                {
+                    if (!ReplayPump.IsActive) return;
+                    string k = __originalMethod.DeclaringType.Name + "." + __originalMethod.Name;
+                    int c; _counts.TryGetValue("ok:" + k, out c);
+                    if (c++ < 6) ReplayLog.Info("replay: 生成流程 <- " + k);
+                    _counts["ok:" + k] = c;
+                }
+                catch { }
+            }
+
+            static Exception Finalizer(MethodBase __originalMethod, Exception __exception)
+            {
+                try
+                {
+                    if (__exception != null && ReplayPump.IsActive)
+                    {
+                        string k = __originalMethod.DeclaringType.Name + "." + __originalMethod.Name;
+                        int c; _counts.TryGetValue("exc:" + k, out c);
+                        if (c < 3)
+                        {
+                            _counts["exc:" + k] = c + 1;
+                            ReplayLog.Warn("replay: 生成流程 " + k + " 抛异常：" + __exception.GetType().Name + " " + __exception.Message);
+                        }
+                    }
+                }
+                catch { }
+                return __exception;
+            }
+        }
+        /// <summary>
+        /// 诊断：`WorldGeneration.UpdateAmbientLight` 每秒打一次它实际读到的设置/计算结果。
+        /// 用来判断"环境光被改回 0"到底是它算出来的，还是别人写的。
+        /// </summary>
+        [HarmonyPatch(typeof(WorldGeneration), "UpdateAmbientLight")]
+        internal static class AmbientProbe
+        {
+            static float _next;
+
+            /// <summary>
+            /// 每 2 秒打印环境光的完整状态（live 和回放都打）：强度/类型/blend/颜色/所在场景，
+            /// 外加相机是否同一套。用来对比"正常游玩"和"回放"到底哪里不一样。
+            /// </summary>
+            static void Postfix(WorldGeneration __instance)
+            {
+                // 这个探针每 2 秒会把场景里所有 Light2D/LightItem/SyncRegistry 扫一遍，
+                // 在几千盏灯的图里就是"隔一秒卡一下"的来源之一。默认关闭，只有开 Diagnostics 才跑。
+                if (!ReplayPlugin.Diagnostics) return;
+                if (Time.unscaledTime < _next) return;
+                _next = Time.unscaledTime + 5f;
+                try
+                {
+                    int setting = -1;
+                    try
+                    {
+                        object v;
+                        if (WorldGeneration.runSettings != null && WorldGeneration.runSettings.TryGetValue("ambientlight", out v) && v != null)
+                            setting = System.Convert.ToInt32(v);
+                    }
+                    catch { }
+
+                    string amb = "-";
+                    try
+                    {
+                        var w = WorldGeneration.world;
+                        var al = w != null ? w.ambientLight : null;
+                        if (al != null)
+                        {
+                            amb = al.name + "#" + al.GetInstanceID()
+                                + " 强度=" + al.intensity.ToString("0.000")
+                                + " 类型=" + al.lightType
+                                + " blend=" + al.blendStyleIndex
+                                + " 色=(" + al.color.r.ToString("0.00") + "," + al.color.g.ToString("0.00") + "," + al.color.b.ToString("0.00") + ")"
+                                + " 开=" + (al.enabled ? 1 : 0)
+                                + " 场景=" + (al.gameObject.scene.IsValid() ? al.gameObject.scene.name : "-")
+                                + " 世界场景=" + (w.gameObject.scene.IsValid() ? w.gameObject.scene.name : "-");
+                        }
+                    }
+                    catch { }
+
+                    string cam = "-";
+                    try
+                    {
+                        var c = PlayerCamera.main;
+                        if (c != null) cam = "cam#" + c.GetInstanceID() + "@" + ((Vector2)c.transform.position).ToString("0.0")
+                            + " ortho=" + (c.GetComponent<Camera>() != null ? c.GetComponent<Camera>().orthographicSize.ToString("0.0") : "-");
+                    }
+                    catch { }
+
+                    // 场景光源盘点（live 和回放都打，用来对比"灯到底在不在"）
+                    int ltotal = 0, lglob = 0, lpoint = 0, lpointOn = 0, llamps = 0;
+                    var offsb = new System.Text.StringBuilder();
+                    try
+                    {
+                        foreach (var l in Resources.FindObjectsOfTypeAll<UnityEngine.Rendering.Universal.Light2D>())
+                        {
+                            if (l == null || l.gameObject == null || !l.gameObject.scene.IsValid()) continue;
+                            ltotal++;
+                            if (l.lightType == UnityEngine.Rendering.Universal.Light2D.LightType.Global) lglob++;
+                            else
+                            {
+                                lpoint++;
+                                if (l.enabled && l.intensity > 0.001f) lpointOn++;
+                                else if (offsb.Length < 400)
+                                    offsb.Append(l.gameObject.name).Append(l.enabled ? "(强度0)" : "(关)").Append(" ");
+                            }
+                        }
+                        foreach (var li in Resources.FindObjectsOfTypeAll<LightItem>())
+                        {
+                            if (li == null || li.gameObject == null || !li.gameObject.scene.IsValid()) continue;
+                            llamps++;
+                        }
+                    }
+                    catch { }
+
+                    // 对象同步表：建筑/物品的 SyncInfo 有没有进到客户端注册表
+                    int regTotal = 0, regBuild = 0, regItem = 0;
+                    try
+                    {
+                        foreach (var kv in Together.NetObjectRegistry.SyncRegistry)
+                        {
+                            regTotal++;
+                            var go = kv.Key;
+                            if (go == null) continue;
+                            if (go.TryGetComponent<BuildingEntity>(out _)) regBuild++;
+                            else if (go.TryGetComponent<Item>(out _)) regItem++;
+                        }
+                    }
+                    catch { }
+
+                    ReplayLog.Info("dbg: 环境光 " + (ReplayPump.IsActive ? "回放" : "live")
+                        + " setting=" + setting + " | " + amb + " | " + cam
+                        + " | 灯: 总=" + ltotal + " 全局=" + lglob + " 点=" + lpoint + "(亮=" + lpointOn + ") 灯物件=" + llamps
+                        + " | 灭的: " + (offsb.Length > 0 ? offsb.ToString().Trim() : "无")
+                        + " | 同步表: 总=" + regTotal + " 建筑=" + regBuild + " 物品=" + regItem);
+                }
+                catch { }
+            }
+        }
 
         internal static void Install(Harmony harmony)
         {
@@ -1737,6 +3259,26 @@ namespace Together.Replay
                 (typeof(GunFireRecord), "gun-fire"),
                 (typeof(BlockClawOnGun), "block-claw-on-gun"),
                 (typeof(BloodSpawnRecord), "blood-spawn"),
+                (typeof(ShellNoAttack), "shell-no-attack"),
+                (typeof(ShellNoTalk), "shell-no-talk"),
+                (typeof(ScreenShaderOverride), "screen-shader-override"),
+                (typeof(ReplayScreenPassProbe), "screen-pass-probe"),
+                (typeof(MinigameHandCapture), "minigame-hand-capture"),
+                (typeof(HealthCloseBlock), "health-close-block"),
+                (typeof(ChunkSleepPause), "chunksleep-pause"),
+                (typeof(GcCollectProbe), "gc-collect-probe"),
+                (typeof(BodyUpdateTimer), "body-update-timer"),
+                (typeof(GameUpdateTimer), "game-update-timer"),
+                (typeof(FluidSkipProbe), "fluid-skip-probe"),
+                (typeof(ChunkScriptSkipProbe), "chunkscript-skip-probe"),
+                (typeof(ModRemoteRagdollOff), "mod-remote-ragdoll-off"),
+                (typeof(ModNetUpdateTimer), "mod-net-update-timer"),
+                (typeof(ModUpdate2sTimer), "mod-update2s-timer"),
+                (typeof(NetSubStepTimer), "net-substep-timer"),
+                (typeof(ReplayWoundViewProbe), "woundview-probe"),
+                (typeof(ReplayRKeyProbe), "rkey-probe"),
+                (typeof(ReplayTalkerLimbHint), "talker-limb-hint"),
+                (typeof(ReplaySettingsTabTracker), "settings-tab-tracker"),
                 (typeof(TalkerForcePatch), "talker-force"),
                 (typeof(TalkerTalkRecord), "talker-talk"),
                 (typeof(GuardMeleeRecord), "guard-melee"),
@@ -1750,6 +3292,15 @@ namespace Together.Replay
                 (typeof(TalkProbePatch), "talk-probe"),
                 (typeof(GuardDeathProbePatch), "guard-death-probe"),
                 (typeof(DestroyProbe), "destroy-probe"),
+                (typeof(ReplayAchievementGuard.CheatWatch), "cheat-watch"),
+                (typeof(ReplayAchievementGuard.BlockTryUnlock), "achievement-try-block"),
+                (typeof(ReplayAchievementGuard.BlockDirectUnlock), "achievement-block"),
+                (typeof(PeerDisconnectLog), "peer-disconnect-log"),
+                (typeof(ShellVisualsBlock), "shell-visuals-block"),
+                (typeof(ReplayOnscreenTalkPatch), "replay-onscreen-talk"),
+                (typeof(ShellBodyFreeze), "shell-body-freeze"),
+                (typeof(ReplayEndingGuard), "replay-ending-guard"),
+                (typeof(ShellUnchipped), "shell-unchipped"),
                 (typeof(SoundRecordPatch), "sound-record"),
                 (typeof(PlushSqueakFilter), "plush-squeak-filter"),
                 (typeof(SoundRecordClipPatch), "sound-record-clip"),
@@ -1757,7 +3308,7 @@ namespace Together.Replay
                 (typeof(InputBlockCollect), "input-block-collect"),
                 (typeof(InputBlockAxis), "input-block-axis"),
                 (typeof(InputBlockKeys), "input-block-keys"),
-                (typeof(InputBlockMousePos), "input-block-mouse"),
+                (typeof(VisionFollowZoom), "vision-follow-zoom"),
             };
 
             foreach (var (type, name) in targets)
@@ -1766,6 +3317,48 @@ namespace Together.Replay
                 if (!ReplayPlugin.Diagnostics && IsProbe(name)) continue;   // 诊断补丁默认不装
                 try { harmony.PatchAll(type); Installed.Add(name); }
                 catch (Exception e) { ReplayLog.Error("patch " + name + " failed: " + e.Message); }
+            }
+
+            if (!Disabled("turret-guards"))
+            {
+                // 每个补丁单独 try：一个类出错不能把整组（商人/炮塔保护）都拖下水
+                var guards = new (Type type, string name)[]
+                {
+                    (typeof(SkipRegenWorld), "skip-regen"),
+                    // 诊断探针已禁用：它们 patch 了 InstantiateWorld/GenerateWorld 的 MoveNext，
+                    // 和模组的 FixWorldBlocks 转译、GenerateWorld 前缀冲突，会让模组的生成补丁 IL Compile Error
+                    // → 完全进不了世界。诊断到此为止，不再挂着。
+                    (typeof(TraderMeetGuard), "trader-meet"),
+                    (typeof(TraderThreatenGuard), "trader-threaten"),
+                    (typeof(TurretRemoteApplyScope), "turret-remote"),
+                    (typeof(TurretShotGuard), "turret-shot"),
+                    (typeof(ShotSendMessageGuard), "shot-sendmessage"),
+                    (typeof(ShotBuildingHealthGuard), "shot-building-health"),
+                };
+                foreach (var g in guards)
+                {
+                    try
+                    {
+                        harmony.PatchAll(g.type);
+                    }
+                    catch (Exception e)
+                    {
+                        ReplayLog.Error("patch " + g.name + " failed: " + e.Message);
+                    }
+                }
+                Installed.Add("turret-guards");
+            }
+
+            if (!Disabled("gen-probe"))
+            {
+                try { harmony.PatchAll(typeof(GenProbe)); Installed.Add("gen-probe"); }
+                catch (Exception e) { ReplayLog.Error("patch gen-probe failed: " + e.Message); }
+            }
+
+            if (!Disabled("ambient-probe"))
+            {
+                try { harmony.PatchAll(typeof(AmbientProbe)); Installed.Add("ambient-probe"); }
+                catch (Exception e) { ReplayLog.Error("patch ambient-probe failed: " + e.Message); }
             }
 
             if (!Disabled("death-hook"))

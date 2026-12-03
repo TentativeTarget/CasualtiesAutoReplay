@@ -58,28 +58,32 @@ namespace Together.Replay
                 if (_lastCount != _files.Length)
                 {
                     _lastCount = _files.Length;
-                    ReplayLog.Info("lightbox: 共 " + _files.Length + " 个录像");
+                    ReplayLog.Info(ReplayText.T("lightbox: 共 ") + _files.Length + ReplayText.T(" 个录像"));
                 }
             }
             catch { }
         }
 
+        static float _styleScale = -1f;
+
         static void Styles()
         {
-            if (_title != null) return;
+            float sc = ReplayUiScale.Factor;
+            if (_title != null && Mathf.Abs(sc - _styleScale) < 0.001f) return;
+            _styleScale = sc;
             ReplayUiAssets.EnsureLoaded();
-            _title = new GUIStyle(GUI.skin.label) { fontSize = 24, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };   // 16 × 1.5
-            _card = new GUIStyle(GUI.skin.label) { fontSize = 16, fontStyle = FontStyle.Bold, wordWrap = false, alignment = TextAnchor.UpperLeft };
-            _small = new GUIStyle(GUI.skin.label) { fontSize = 14 };
-            _mono = new GUIStyle(GUI.skin.label) { fontSize = 11 };
-            _cardName = new GUIStyle(GUI.skin.label) { fontSize = 40, fontStyle = FontStyle.Bold, alignment = TextAnchor.UpperLeft };
-            _cardInfo = new GUIStyle(GUI.skin.label) { fontSize = 35, alignment = TextAnchor.MiddleLeft };
+            _title = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(24), fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };   // 16 × 1.5
+            _card = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(16), fontStyle = FontStyle.Bold, wordWrap = false, alignment = TextAnchor.UpperLeft };
+            _small = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(14) };
+            _mono = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(11) };
+            _cardName = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(40), fontStyle = FontStyle.Bold, alignment = TextAnchor.UpperLeft };
+            _cardInfo = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(35), alignment = TextAnchor.MiddleLeft };
             // 卡片文字比纯白灰 1/5（0.8）
             var cardText = new Color(0.93f, 0.93f, 0.93f, 1f);
             _cardName.normal.textColor = cardText;
             _cardInfo.normal.textColor = cardText;
-            _detKey = new GUIStyle(GUI.skin.label) { fontSize = 35, fontStyle = FontStyle.Bold };
-            _detVal = new GUIStyle(GUI.skin.label) { fontSize = 35 };
+            _detKey = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(35), fontStyle = FontStyle.Bold };
+            _detVal = new GUIStyle(GUI.skin.label) { fontSize = ReplayUiScale.Px(35) };
 
             // 不覆盖字体：游戏/中文补丁已经让 GUI.skin 能显示中文（像素风）
         }
@@ -91,7 +95,7 @@ namespace Together.Replay
         {
             var f = ReplayUiAssets.GameFont;
             if (f == null) f = GUI.skin != null ? GUI.skin.font : null;
-            if (!_fontLogged && f != null) { _fontLogged = true; ReplayLog.Info("font: UI 使用 " + f.name); }
+            if (!_fontLogged && f != null) { _fontLogged = true; ReplayLog.Info(ReplayText.T("font: UI 使用 ") + f.name); }
             var thin = ReplayUiAssets.GameFontThin;
 
             // 标题/名字用正常体，信息行用细体
@@ -130,7 +134,7 @@ namespace Together.Replay
             // 压到最上层：Together 自己的 IMGUI 比我们晚画，会盖在我们遮罩之上
             int oldDepth = GUI.depth;
             GUI.depth = -5000;
-            try { DrawInternal(); }
+            try { DrawInternal(); DrawRefuseToast(); }
             finally { GUI.depth = oldDepth; }
         }
 
@@ -158,7 +162,7 @@ namespace Together.Replay
 
             float headerH = 40 * sc;                  // 标题占的高度
             GUI.Label(new Rect(box.x, box.y, box.width, headerH),
-                "录像光箱   (" + _files.Length + ")    F8 关闭", _title);
+                ReplayText.T("录像光箱   (") + _files.Length + ReplayText.T(")    F8 关闭"), _title);
 
             float pad = 14 * sc;
             float top = box.y + headerH;
@@ -263,7 +267,7 @@ namespace Together.Replay
                 if (hasSel) DrawSelectionFrame(selTarget, sc);
 
                 if (_files.Length == 0)
-                    GUI.Label(new Rect(0, 0, area.width, 44 * sc), "（还没有录像）",
+                    GUI.Label(new Rect(0, 0, area.width, 44 * sc), ReplayText.T("（还没有录像）"),
                         new GUIStyle(_detVal) { alignment = TextAnchor.MiddleLeft });   // 与右侧详情同字号
             }
             finally { GUI.EndGroup(); }
@@ -300,28 +304,49 @@ namespace Together.Replay
             }
         }
 
+        static readonly System.Collections.Generic.HashSet<string> _cardLogged =
+            new System.Collections.Generic.HashSet<string>();
+
         static void DrawCardAt(string path, Rect r, float sc)
         {
             bool selected = path == _selected;
             bool hover = r.Contains(new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y));
 
             var inf = ReplayFileInfo.Read(path);
-            var art = ReplayUiAssets.LoadBanner(inf.MaxBiome >= 0 ? inf.MaxBiome : 0);
+            var art = inf.Training ? ReplayUiAssets.TrainingArt()
+                : ReplayUiAssets.LoadBanner((inf.MaxBiome >= 0 ? inf.MaxBiome : 0));
 
-            // 画面实际绘制矩形：按原图比例塞进卡片（不裁切）。
-            // 角色立绘、齿孔带都跟着这个矩形走，保证三者对齐。
-            Rect artDrawn = r;
+            // 诊断：每张卡只打一次「层号 → 实际用的素材名」，用来核对 F8 卡片
+            try
+            {
+                if (ReplayPlugin.Diagnostics && _cardLogged.Add(path))
+                {
+                    string want = inf.Training ? "load_12(训练场)"
+                        : ReplayUiAssets.LoadArtName(inf.MaxBiome >= 0 ? inf.MaxBiome : 0) + ".png";
+                    ReplayLog.Info("card: " + System.IO.Path.GetFileName(path)
+                        + " min=" + inf.MinBiome + " max=" + inf.MaxBiome
+                        + " train=" + inf.Training + " art=" + want
+                        + " tex=" + (art != null ? art.name + " " + art.width + "x" + art.height : "null"));
+                }
+            }
+            catch { }
+
+            // 齿孔带永远留在卡片内部：先把卡片上下各让出一条带高，画面只在中间区域里按比例摆放。
+            // （以前画面直接按整张卡片 fit，比例刚好时齿孔带会被画到卡片外面，压到相邻卡片上。）
+            float artBand = ReplayFilmStrip.BandHeight(r);
+            var inner = new Rect(r.x, r.y + artBand, r.width, Mathf.Max(1f, r.height - artBand * 2f));
+
+            Rect artDrawn = inner;
             if (art != null && art.width > 0 && art.height > 0)
-                artDrawn = FitRect(r, art.width / (float)art.height);
-
-            float artBand = ReplayFilmStrip.BandHeight(artDrawn);
+                artDrawn = FitRect(inner, art.width / (float)art.height);
 
             // 画面之外的留白（与齿孔带互不重叠）
             ReplayFilmStrip.FillMargins(r, artDrawn, artBand, 1f);
 
             if (art == null)
             {
-                try { UIBullshit._GUI_9SlicePanel(r, selected ? 0.3f : 0.16f, 0.95f, false, UIBullshit.unscaled_uiBlockNano); }
+                // 没有原画：只画底板，不画齿孔带（没有画面时那两条带子只会显得脏）
+                try { UIBullshit._GUI_9SlicePanel(inner, selected ? 0.3f : 0.16f, 0.95f, false, UIBullshit.unscaled_uiBlockNano); }
                 catch { }
             }
             else
@@ -330,12 +355,12 @@ namespace Together.Replay
                 GUI.color = new Color(1f, 1f, 1f, hover || selected ? 1f : 0.92f);
                 GUI.DrawTexture(artDrawn, art, ScaleMode.ScaleToFit, true);
                 GUI.color = o1;
+
+                // 齿孔带贴着画面上下边（此时一定还在卡片里）
+                ReplayFilmStrip.DrawBands(artDrawn, artBand, 1f);
             }
 
             DrawChars(artDrawn, inf);
-
-            // 齿孔带贴着画面上下边（不是卡片边）
-            ReplayFilmStrip.DrawBands(artDrawn, artBand, 1f);
 
             // 常亮淡框；悬停时变白（选中的黄框由动画层画）
             {
@@ -474,7 +499,8 @@ namespace Together.Replay
 
             if (has)
             {
-                var art = ReplayUiAssets.LoadBanner(inf.MaxBiome >= 0 ? inf.MaxBiome : 0);
+                var art = inf.Training ? ReplayUiAssets.TrainingArt()
+                : ReplayUiAssets.LoadBanner((inf.MaxBiome >= 0 ? inf.MaxBiome : 0));
                 if (art != null) GUI.DrawTexture(pr, art, ScaleMode.ScaleToFit, true);
                 DrawChars(pr, inf);
             }
@@ -499,32 +525,32 @@ namespace Together.Replay
                 else if (!string.IsNullOrEmpty(inf.Names))
                     playersText = inf.Names.Replace(",", "    ");
                 else
-                    playersText = inf.Players + " 人";
+                    playersText = inf.Players + ReplayText.T(" 人");
             }
 
             // 字段一直显示，没有选中时值留空
-            Line(ref y, area, sc, "文件名", has ? Path.GetFileName(_selected) : "");
-            Line(ref y, area, sc, "时长", durText);
-            Line(ref y, area, sc, "层", has ? ReplayFileInfo.LayerText(inf) : "");
-            Line(ref y, area, sc, "文件版本", has ? ReplayFileInfo.FormatText(inf) : "");
-            Line(ref y, area, sc, "玩家", playersText);
-            Line(ref y, area, sc, "地图种子",
+            Line(ref y, area, sc, ReplayText.T("文件名"), has ? Path.GetFileName(_selected) : "");
+            Line(ref y, area, sc, ReplayText.T("时长"), durText);
+            Line(ref y, area, sc, ReplayText.T("层"), has ? ReplayFileInfo.LayerText(inf) : "");
+            Line(ref y, area, sc, ReplayText.T("文件版本"), has ? ReplayFileInfo.FormatText(inf) : "");
+            Line(ref y, area, sc, ReplayText.T("玩家"), playersText);
+            Line(ref y, area, sc, ReplayText.T("地图种子"),
                 has ? (string.IsNullOrEmpty(inf.SeedHash)
-                        ? (string.IsNullOrEmpty(inf.SeedHex) ? "（未记录）" : inf.SeedHex)
+                        ? (string.IsNullOrEmpty(inf.SeedHex) ? ReplayText.T("（未记录）") : inf.SeedHex)
                         : inf.SeedHash) : "");
-            Line(ref y, area, sc, "随机种子",
-                has ? (string.IsNullOrEmpty(inf.Rng0) ? "（未记录）" : inf.Rng0) : "");
-            Line(ref y, area, sc, "引导数据包",
-                has ? (inf.HasBootstrap ? "完整" : "缺失（无法独立回放）") : "");
+            Line(ref y, area, sc, ReplayText.T("随机种子"),
+                has ? (string.IsNullOrEmpty(inf.Rng0) ? ReplayText.T("（未记录）") : inf.Rng0) : "");
+            Line(ref y, area, sc, ReplayText.T("引导数据包"),
+                has ? (inf.HasBootstrap ? ReplayText.T("完整") : ReplayText.T("缺失（无法独立回放）")) : "");
 
             y += 8 * sc;
             float bw = (area.width - 10 * sc) * 0.5f;
-            ReplayRecordUi.Button(new Rect(area.x, y, bw, 30 * sc), "载入回放", sc, () =>
+            ReplayRecordUi.Button(new Rect(area.x, y, bw, 30 * sc), ReplayText.T("载入回放"), sc, () =>
             {
                 if (_selected == null) return;
                 if (ReplayPump.Begin(_selected)) { Visible = false; ReplayEditorUi.Visible = true; }
             });
-            ReplayRecordUi.Button(new Rect(area.x + bw + 10 * sc, y, bw, 30 * sc), "删除", sc, () =>
+            ReplayRecordUi.Button(new Rect(area.x + bw + 10 * sc, y, bw, 30 * sc), ReplayText.T("删除"), sc, () =>
             {
                 if (_selected == null) return;
                 try { File.Delete(_selected); } catch { }
@@ -560,6 +586,30 @@ namespace Together.Replay
             GUI.Label(new Rect(area.x, y, 130 * sc, 40 * sc), key, _detKey);
             GUI.Label(new Rect(area.x + 135 * sc, y, valW, h), value, _detVal);
             y += h + 8 * sc;
+        }
+
+        /// <summary>版本不匹配被拒绝时，在灯箱底部显示 12 秒红字说明。</summary>
+        static void DrawRefuseToast()
+        {
+            try
+            {
+                string msg = ReplayPump.RefuseMessage;
+                if (string.IsNullOrEmpty(msg) || Time.unscaledTime > ReplayPump.RefuseUntil) return;
+                float sc = Mathf.Max(1f, UIBullshit.uiScale);
+                var r = new Rect(Screen.width * 0.08f, Screen.height * 0.72f, Screen.width * 0.84f, 96 * sc);
+                var bg = new GUIStyle(GUI.skin.box);
+                GUI.Box(r, GUIContent.none, bg);
+                var st = new GUIStyle(GUI.skin.label)
+                {
+                    wordWrap = true,
+                    fontSize = ReplayUiScale.Px(15 * sc),
+                    alignment = TextAnchor.UpperLeft,
+                    normal = { textColor = new Color(1f, 0.45f, 0.4f) }
+                };
+                if (ReplayUiAssets.GameFont != null) st.font = ReplayUiAssets.GameFont;
+                GUI.Label(new Rect(r.x + 12 * sc, r.y + 10 * sc, r.width - 24 * sc, r.height - 20 * sc), msg, st);
+            }
+            catch { }
         }
     }
 }
