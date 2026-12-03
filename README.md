@@ -8,7 +8,7 @@
 | | |
 |---|---|
 | 游戏 | Casualties: Unknown 1.0.2 |
-| 依赖 | BepInEx 5.4.23.5 · Casualties: Together **v5.5.5** · CUCoreLib 1.1 |
+| 依赖 | BepInEx 5.4.23.5 · Casualties: Together **v5.5.6** · CUCoreLib 1.1 |
 | 录像格式 | `.ctrp` v7.7 |
 | 当前版本 | 0.3.0-e5362d4 |
 
@@ -65,7 +65,7 @@
 ## 2. 安装
 
 1. 游戏本体 1.0.2 + BepInEx 5.4.23.5；
-2. Casualties: Together **5.5.5** 及其依赖 `CUCoreLib.dll`；
+2. Casualties: Together **5.5.6** 及其依赖 `CUCoreLib.dll`；
 3. 把本插件放进 Together 目录：
 
 ```
@@ -173,12 +173,14 @@ dotnet build CasualtiesReplay.csproj -c Release -p:GameDir="D:\Games\Casualties 
 
 | 插件 | Casualties: Together | 录像格式 |
 |---|---|---|
-| 0.3.0 | 5.5.5 | 7.7 |
+| 0.3.0 | 5.5.6 | 7.7 |
 | 0.2.2 | 5.5.2 | 7.3 |
 | 0.2.1 | 5.5.2 | 7.2 |
 | 0.2.0 | 5.5.2 | 7.1 |
 
 （0.2.0–0.2.2 都跑在 Together 5.5.2 上；CUCoreLib 1.1 是 Together 5.5.2 起就要求的依赖。）
+
+录像按**录制时的模组版本**校验：5.5.5 录的像在 5.5.6 上会被明确拒绝，要用对应版本播。
 
 ---
 
