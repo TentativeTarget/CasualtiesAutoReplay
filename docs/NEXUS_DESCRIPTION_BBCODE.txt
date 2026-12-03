@@ -1,0 +1,230 @@
+[b][size=6]Casualties: Replay[/size][/b]
+[b]Version[/b] 0.3.1-82dff74　·　[b]Game[/b] Casualties: Unknown 1.0.2　·　[b]Requires[/b] Together 5.5.6 + CUCoreLib 1.1　·　[b]Format[/b] .ctrp v7.7
+
+[line]
+
+A session replay companion plugin for the multiplayer mod [b]Casualties: Together[/b] on [b]Casualties: Unknown[/b].
+给 [b]Casualties: Unknown[/b] 的多人 Mod [b]Casualties: Together[/b] 用的战局回放伴生插件。
+
+What gets recorded is the [b]complete network message stream from the server's point of view[/b]; on playback a fake transport pours it back into the [b]vanilla client pipeline[/b] — so nothing needs per-entity serialization, and the game doesn't have to be deterministic.
+录制的是[b]服务器视角的完整网络消息流[/b]，回放时用一个假的传输层把这股流灌回[b]原版客户端管线[/b]——所以不需要为任何实体写序列化，也不要求游戏具备确定性。
+
+[quote][b]Warning: because of how the plugin works, replay is never judged as cheating.[/b]
+If the replay you watch never used a console command (or you watch the part before the command), those actions still count toward achievements. If you care about achievements, run a command before replaying, or watch from a save you played yourself.
+[i]警告：由于插件的实现方式，回放过程中不会被判定为作弊。如果观看的录像里没有使用过指令（或在使用指令之前的那段操作），那些操作依然会被计入成就统计。如果在意成就，请先用指令再回放，或观看由自己游玩的存档。[/i]
+[/quote]
+
+Compatibility is [b]strictly validated[/b]: the mod version is stored in the replay header, and files with a mismatched version are rejected outright instead of being played back into a pile of broken state.
+兼容性是[b]硬校验[/b]的：录像头里记了模组版本，版本对不上的文件会被明确拒绝，而不是放进去播出一堆错位的东西。
+
+[line]
+
+[b][size=5]Changelog / 更新日志[/size][/b]
+[list]
+[*][b]v0.3.1-82dff74[/b]
+[*][b]Gamepad bindings and input feedback[/b] — every pad button can be bound in Settings, and the diagram lights up as it reads input; it really is a fun little minigame. [i]手柄按键绑定与输入反馈：按键都能在设置里绑，手柄图上会跟着亮，真像个好玩的小游戏；[/i]
+[*][b]Adapted to Together 5.5.6[/b] — that version still feels a bit unstable; 5.5.5 is the safer choice for now. [i]适配了 CU:Together 5.5.6：感觉这个版本还不太稳定，先用 5.5.5 更稳；[/i]
+[*][b]New actions[/b] — health panel and a one-press 1× speed, both bindable to the pad. [i]新增动作：健康面板、一键一倍速，都能绑到手柄上；[/i]
+[*][b]Fixed deep-layer backgrounds[/b] — the parallax background now rebuilds per layer instead of keeping layer 0's tiles. [i]修复深层背景：视差背景会按层重建，不再留着第 0 层的块；[/i]
+[*][b]v0.3.0-e5362d4[/b]
+[*][b]English isn't fully localized[/b] — sorry, English enjoyers, I did my best. [i]英文不那么本地化：抱歉英文享受者，我尽力了；[/i]
+[*][b]Built around UI operations[/b] — so it doesn't eat a pile of hotkeys; gamepad mode aside. [i]围绕UI操作：为了不占用那么多快捷键，手柄模式除外；[/i]
+[*][b]Fixed unbounded memory growth[/b] — it no longer grabs 20 MB every second for no reason (there may still be a little left, but far less). [i]修复了内存无限制膨胀的BUG：现在不会每秒无缘无故占用20MB的内存了（可能还会有一点，但是少了很多）；[/i]
+[*][b]Reworked follow and free camera[/b] — the free view now rides an on-clip player, and freecam can be toggled by command; nice to have the choice. [i]重做了跟随和自由相机：现在用一个onclip的玩家做自由视角，freecam模式可以自己打指令切换，多一个选择挺好的；[/i]
+[*][b]Ragdoll state can be recorded[/b] — you can see your own ragdoll now! It used to be frozen (because of how MP forwards things). [i]可以录制布娃娃状态：可以看到自己的布娃娃状态了！之前是冻结的（MP转发机制的原因）；[/i]
+[*][b]Adapted to Together 5.5.5's generation timing[/b] — that changed a ton of things! Why did 5.5.5 suddenly reorder generation?! [i]适配了Together5.5.5的生成时序：改了一大堆东西啊！为什么5.5.5版本突然把生成顺序改了！[/i]
+[*][b]You can open the trader UI now, nice[/b] — part of why noclip got reworked. [i]现在可以查看商人界面了，棒！：改noclip有一部分原因是为了这个；[/i]
+[*][b]Naturally generated climbing ropes, vines and mycelium are synced[/b] — players no longer look like they're floating in mid-air. [i]同步了自然生成的攀爬绳和藤蔓、菌索乱七八糟的：现在玩家不会看起来悬浮在空中了；[/i]
+[*][b]You can see dialogue now[/b] — no guarantee it's the exact original line. [i]现在可以看到台词：但是不保证是原来那句；[/i]
+[*][b]PS5 controller support (with analog triggers!)[/b] — the pad is made for camera work, Grey Star cinematographer! [i]支持了PS5手柄（还有线性扳机！）：手柄设计是用来进行各种运镜的，灰星摄影师！[/i]
+[/list]
+
+[b]Planned / 计划中的[/b]
+[list]
+[*][b]More views[/b] — information views for reviewing, and camera-language views for recording. [i]更多视角：服务于复盘的各种信息视角、服务于录制镜头语言的视角；[/i]
+[*][b]More complete key binding[/b] — yes, for the gamepad. [i]更完整的键位设置功能：对，用于手柄的；[/i]
+[*][b]More synced state[/b] — plenty still can't be synced, sadly. [i]更多的同步信息：现在依旧有不少东西无法同步，伤心；[/i]
+[/list]
+
+[line]
+
+[b][size=5]1. Features / 功能[/size][/b]
+
+[b]Recording / 录制[/b]
+[list]
+[*][b]Omniscient recording[/b] — turns on automatically on a host or dedicated server: entity state, broadcast messages and the whole map in one go (roughly?). [i]全知录制：主机/专用服务器上自动开启——实体状态、广播消息、全图地形一次不落（大概？）；[/i]
+[*][b]Fake client injection[/b] — messages that only go to "other clients" get recorded too, so hosting a lobby doesn't lose angles. [i]假客户端注入：只发给「其他客户端」的消息也能录到，开房间玩时不会缺失视角；[/i]
+[*][b]Local event capture[/b] — attacks, attack effects, muzzle flashes, debris, tracers, recoil, ragdoll poses, dialogue, SFX, music. [i]本地事件补录：攻击、攻击特效、枪口火焰、碎屑、弹道、后坐、布娃娃姿态、台词、音效、音乐。[/i]
+[/list]
+
+[b]Playback / 回放[/b]
+[list]
+[*][b]Fake transport[/b] — messages are poured back into the vanilla pipeline in the original timing; terrain, entities, items and traders line up exactly. [i]假传输层：消息按录制时的时序灌回原版管线，地形/实体/物品/商人全部一致；[/i]
+[*][b]State channels[/b] — light color/intensity, crystal tinting (only the crystals that actually have an effect), wall decorations, trader state, generation events, climbables (ropes/vines). [i]状态通道：灯光颜色/强度、水晶染色（目前只染了有效果的水晶）、背景墙装饰、商人状态、生成事件、攀爬实体（绳/藤蔓）；[/i]
+[*][b]Seeking[/b] — seek anywhere (scene reload plus a keyframe fast-forward that is (not really) silent). [i]跳转：任意位置 seek（场景重载 + 关键帧（并不）静默的快进）；[/i]
+[*][b]Camera[/b] — follow / spectate / free roam, bindable to the recorded player's view. [i]相机：跟随 / 观战 / 自由漫游，可绑定录像玩家视角；[/i]
+[*][b]View zoom[/b] — mouse wheel or gamepad triggers L2/R2, default 0.2x (zoom in) to 4.0x (zoom out), smoothed; range, speed and curve are adjusted in the settings card. [i]视角缩放：滚轮或手柄扳机 L2/R2，默认 0.2×（拉近）–4.0×（拉远），带平滑；范围/速度/曲线在设置卡片里调。[/i]
+[/list]
+
+[b]Interface / 界面[/b]
+[list]
+[*][b]F8 Lightbox[/b] — recording card list (layer art, character portrait, duration, player name/species, seed), double-click to load. [i]F8 光箱：录像卡片列表（层原画、角色立绘、时长、玩家名/种族、种子），双击载入；[/i]
+[*][b]F9 Editor[/b] — timeline, keyframe ticks, drag to seek, markers, speed, clip points. [i]F9 剪辑器：时间线、关键帧刻度、拖拽跳转、标记点、倍速、片段打点；[/i]
+[*][b]Record panel[/b] — recording state, start/stop. [i]录制面板：录制状态、开始/停止。[/i]
+[/list]
+
+[b]Clips / 片段[/b]
+[list]
+[*]Set in/out points and export a clip that [b]does not necessarily include a bootstrap pack[/b]. The feature isn't guaranteed to work and is still experimental; for footage that matters, keep the original full recording. [i]打入点/出点，导出不一定包含引导包的片段。功能不一定可用且仍属实验，重要素材建议保留原始整场录像。[/i]
+[/list]
+
+[line]
+
+[b][size=5]2. Installation / 安装[/size][/b]
+[list]
+[*]1. Game version 1.0.2 + BepInEx 5.4.23.5; [i]游戏本体 1.0.2 + BepInEx 5.4.23.5；[/i]
+[*]2. Casualties: Together [b]5.5.6[/b] and its dependency CUCoreLib.dll; [i]Casualties: Together 5.5.6 及其依赖 CUCoreLib.dll；[/i]
+[*]3. Drop this plugin into the Together folder: [i]把本插件放进 Together 目录：[/i]
+[/list]
+
+[code]BepInEx/plugins/Together/
+├── CasualtiesReplay.dll
+└── replay_ui/                 # optional art (layer art, character art, button art)[/code]
+
+If replay_ui/ is missing it still runs; card backgrounds just fall back to in-game textures.
+[i]replay_ui/ 缺失也能跑，只是卡片背景改用游戏内贴图。[/i]
+
+Layer art and character art are game assets, so the repository doesn't include them. The plugin [b]caches them from game memory automatically[/b] — load into a world once and they're all there, no external tools needed.
+[i]层原画和角色立绘是游戏资源，仓库不包含；插件会自动从游戏内存缓存，进过一次世界就齐了，不需要外部工具。[/i]
+
+Replay directory: [b]%LocalAppData%Low\Orsoniks\CasualtiesUnknown\mp_replays\[/b] (*.ctrp)
+[i]录像目录：%LocalAppData%Low\Orsoniks\CasualtiesUnknown\mp_replays\（*.ctrp）[/i]
+
+[line]
+
+[b][size=5]3. Hotkeys / 热键[/size][/b]
+Only the keys below are taken by default; everything else is a button in a panel, or bind it yourself in [b]Settings → Input[/b] (takes effect immediately).
+[i]默认只占下面这几个键，其余都在面板里点或自己绑（设置 → 输入，改完即时生效）：[/i]
+[list]
+[*][b]F5[/b] — start / stop recording (host or dedicated server only) [i]开始 / 停止录制（仅主机或专用服务器）[/i]
+[*][b]F8[/b] — lightbox (recording list) [i]光箱（录像列表）[/i]
+[*][b]F9[/b] — editor / overlay toggle [i]剪辑器 / 覆盖层开关[/i]
+[*][b]F4[/b] — follow ↔ free roam (Shift+F4 = old free camera, as a fallback) [i]跟随 ↔ 自由漫游（Shift+F4 = 旧自由相机，应急）[/i]
+[*][b]Mouse wheel[/b] — view zoom [i]视角缩放[/i]
+[/list]
+
+Everything else is unbound by default and has a button in the editor: play/pause, speed (0.25x–8x), ±10 seconds, next spectate target, free roam, clip/export, zoom reset.
+[i]其余操作默认都无键，剪辑器里都有按钮：播放/暂停、倍速（0.25×–8×）、±10 秒、观战切目标、自由漫游、打点/导出、缩放归位。[/i]
+
+F6/F7 no longer take keys (clip points moved to the "in point / out point" buttons in the record panel).
+[i]F6/F7 已经不占键了（片段打点改由录制面板的「入点/出点」按钮）。[/i]
+
+[b]Gamepad (I use a DualSense, connected directly over HID) / 手柄[/b]
+[list]
+[*][b]L2 / R2[/b] — analog zoom in / out (the trigger pressure drives it, bindings can be changed) [i]线性拉近 / 拉远（按压力度驱动，可改绑定）[/i]
+[*][b]Left stick[/b] — free roam movement (hard-wired, not bindable) [i]自由漫游移动（写死，不参与绑定）[/i]
+[*][b]Right stick[/b] — mouse cursor; R3 = left click [i]鼠标指针；右摇杆按下 = 左键[/i]
+[*][b]Touchpad[/b] — absolute pointer + click (default), or two buttons L/R if you turn the pointer mode off [i]触摸板：绝对指针 + 左键（默认），关掉指针模式就是左右两个按钮[/i]
+[*][b]Triangle / Circle / Cross / Square[/b] — record panel, play/pause, editor, health panel [i]录制面板 / 播放暂停 / 剪辑器 / 健康面板[/i]
+[*][b]L1 / R1[/b] — spectate next / free roam toggle [i]观战切目标 / 自由漫游[/i]
+[*][b]Touchpad left / right[/b] — play/pause, speed cycle [i]播放暂停 / 倍速切换[/i]
+[*][b]R3 press[/b] — zoom reset to 1.0 [i]缩放归位 1.0[/i]
+[/list]
+
+Every pad button is bindable (Settings → pad diagram → click a label). [b]Whatever is bound belongs to the plugin; everything unbound passes straight through to the game[/b] — there is no key that is always taken any more. The character still can't be operated during a replay.
+[i]每个手柄键都能在设置里绑（点手柄图上的标注）。[b]绑了哪个键，那个键就归插件；没绑的原样交给游戏[/b]——不再有"永远被占用"的键。回放里角色照常不能操作。[/i]
+
+Painting on the pad diagram: the hands follow the touchpad, jump to the button you press, circle the stick you push, and follow controller acceleration a little.
+[i]手柄图上的手：跟着触摸板走、按哪个键就飞过去点一下、推摇杆会绕着摇杆转圈，还会小幅跟随手柄的加速度。[/i]
+
+[quote][b]For the gamepad to work, the game's "input conversion" (Steam Input) must be turned OFF in Steam[/b] — while it's on, Steam takes exclusive hold of the HID device and neither the triggers nor the stick can be read!
+[i]想让手柄生效，Steam 里这个游戏的「输入转换」必须关掉——开着时 Steam 会独占 HID，扳机和摇杆都读不到！[/i][/quote]
+
+[line]
+
+[b][size=5]4. Building / 构建[/size][/b]
+Requires [b].NET SDK 8[/b] (just the SDK, no Visual Studio).
+[i]前置：.NET SDK 8（只需 SDK，不需要 VS）。[/i]
+
+[code]# game folder resolution order: -p:GameDir → CU_GAME_DIR env var → Steam default path
+dotnet build CasualtiesReplay.csproj -c Release
+
+# custom path:
+dotnet build CasualtiesReplay.csproj -c Release -p:GameDir="D:\Games\Casualties Unknown"[/code]
+
+The output is copied automatically to $(GameDir)/BepInEx/plugins/Together/.
+[i]产物自动复制到 $(GameDir)/BepInEx/plugins/Together/。[/i]
+
+[b]No NuGet network access needed[/b]: BepInEx, 0Harmony, CasualtiesMP, LiteEntitySystem, LiteNetLib, K4os.LZ4 and the Unity modules are all plain file references against the game folder.
+[i]不依赖 NuGet 联网：BepInEx、0Harmony、CasualtiesMP、LiteEntitySystem、LiteNetLib、K4os.LZ4、Unity 各模块全部是对游戏目录的文件引用。[/i]
+
+[line]
+
+[b][size=5]5. Configuration / 配置[/size][/b]
+BepInEx/config/casualties.together.replay.cfg
+[list]
+[*][b]Recording / AutoRecordOnSession[/b] = true — auto-start recording when the host enters a world [i]主机进世界自动开录[/i]
+[*][b]Recording / EnablePhantomPlayer[/b] = true — use a phantom player to receive entity state [i]用幽灵玩家接收实体状态[/i]
+[*][b]Recording / InjectFakeClient[/b] = true — inject a fake client id to record messages meant only for others [i]注入假客户端 id，录到只发给别人的消息[/i]
+[*][b]Recording / FakeClientId[/b] = 250 — fake client id (must not collide with real players) [i]假客户端 id（不要和真实玩家冲突）[/i]
+[*][b]Recording / CaptureAllEffects[/b] = true — also record instantiated effects and all animation states (larger files) [i]连实例化特效与全部动画状态一起录（体积会涨）[/i]
+[*][b]Recording / OutputDir[/b] = empty — replay directory; empty means persistentDataPath [i]录像目录，空则用 persistentDataPath[/i]
+[*][b]Playback / FreezeUntilTerrain[/b] = true — freeze the clock until terrain is laid down [i]地形铺完之前冻结时钟[/i]
+[*][b]Playback / AllowVersionMismatch[/b] = false — allow playing replays from a mismatched version (not recommended) [i]允许播放版本不符的录像（不建议）[/i]
+[*][b]Replay / AutoSpectator[/b] = true — automatically enter HUD-less spectator after playback starts [i]进入回放后自动开无 HUD 观战[/i]
+[*][b]Replay / BlockMoveInput[/b] = false — block movement input so you can't drive the recorded character [i]屏蔽移动输入，防止操纵录像里的角色[/i]
+[*][b]Replay / ZoomEnabled[/b] = true — wheel / gamepad zoom [i]滚轮 / 手柄缩放[/i]
+[*][b]Replay / ZoomMin / ZoomMax[/b] = 0.2 / 4.0 — zoom-in limit / zoom-out limit [i]拉近上限 / 拉远上限[/i]
+[*][b]Replay / ZoomTriggerRate[/b] = 3.7 — trigger zoom speed (multiplier per second at full press) [i]扳机缩放速度（推到底时每秒的倍率）[/i]
+[*][b]Replay / ZoomSmoothRate[/b] = 8 — zoom smoothing rate (higher = snappier) [i]缩放平滑速率（越大越跟手）[/i]
+[*][b]Replay / PadEnabled[/b] = true — gamepad support [i]手柄支持[/i]
+[*][b]Replay / FreeWalkSpeed[/b] = 50 — free roam speed limit (left stick fully pushed, world units/second) [i]自由漫游速度上限（左摇杆推到底，世界单位/秒）[/i]
+[*][b]Replay / MusicFallback[/b] = false — play a track when the replay has no music (off = strictly vanilla) [i]录像里没音乐时补播一首（关=严格按原版）[/i]
+[*][b]Debug / Diagnostics[/b] = false — diagnostic probes and dumps (writes files, keep it off normally) [i]诊断探针与 dump（会写文件，平时保持关闭）[/i]
+[*][b]Debug / PatchDisable[/b] = empty — comma-separated patch names to skip installing (for diagnostics) [i]逗号分隔的补丁名，跳过安装（诊断用）[/i]
+[/list]
+
+Zoom range / trigger speed and curve, free roam speed and curve all have sliders under the "[b]Casualties: Replay[/b]" group in game settings — drag and it applies immediately and writes back to the cfg, no file editing needed.
+[i]缩放范围/扳机速度/曲线、漫游速度/曲线这几项，在游戏设置的「Casualties: Replay」分组里都有滑条，拖动即生效并写回 cfg，不用改文件。[/i]
+
+[line]
+
+[b][size=5]6. Known issues / 已知问题[/size][/b]
+[list]
+[*][b]Clip export[/b] is still experimental; don't rely on it as your only way of keeping footage. [i]片段导出仍属实验，不建议作为唯一保存手段；[/i]
+[*][b]Music[/b] is only partially recorded (background tracks, threat themes, achievement sound sequences); a few scenes may be quiet. [i]音乐只记录了部分（背景曲、威胁主题、成就音效序列），少数场景可能安静；[/i]
+[*]The replay format moves forward with versions (currently 7.7); old replays need the matching version to play. [i]录像格式随版本前进（当前 7.7），老录像需用对应版本播放。[/i]
+[/list]
+
+[line]
+
+[b][size=5]7. Versions and compatibility / 版本与兼容[/size][/b]
+[list]
+[*][b]0.3.1[/b] — Together 5.5.6 — format 7.7
+[*][b]0.3.0[/b] — Together 5.5.6 — format 7.7
+[*][b]0.2.2[/b] — Together 5.5.2 — format 7.3
+[*][b]0.2.1[/b] — Together 5.5.2 — format 7.2
+[*][b]0.2.0[/b] — Together 5.5.2 — format 7.1
+[/list]
+
+(0.2.0–0.2.2 all ran on Together 5.5.2; CUCoreLib 1.1 has been a required dependency since Together 5.5.2.)
+[i]（0.2.0–0.2.2 都跑在 Together 5.5.2 上；CUCoreLib 1.1 是 Together 5.5.2 起就要求的依赖。）[/i]
+
+Replays are validated against the [b]mod version they were recorded with[/b]: a 5.5.5 replay is rejected on 5.5.6 and must be played on the matching version.
+[i]录像按录制时的模组版本校验：5.5.5 录的像在 5.5.6 上会被明确拒绝，要用对应版本播。[/i]
+
+[line]
+
+[b][size=5]8. Documentation / 文档[/size][/b]
+[list]
+[*][url=https://github.com/TentativeTarget/CasualtiesAutoReplay/blob/master/docs/STATUS.md]docs/STATUS.md[/url] — progress, verified findings, known issues, next steps [i]进度、已验证结论、已知问题、下一步[/i]
+[*][url=https://github.com/TentativeTarget/CasualtiesAutoReplay/blob/master/docs/ARCHITECTURE.md]docs/ARCHITECTURE.md[/url] — how recording and playback work [i]录制/回放原理[/i]
+[*][url=https://github.com/TentativeTarget/CasualtiesAutoReplay/blob/master/docs/FORMAT.md]docs/FORMAT.md[/url] — the .ctrp binary format (v7) [i].ctrp 二进制格式（v7）[/i]
+[*][url=https://github.com/TentativeTarget/CasualtiesAutoReplay/blob/master/docs/PITFALLS.md]docs/PITFALLS.md[/url] — [b]every pit we fell into[/b] (read this first if you want to modify the mod) [i]踩过的坑（想改这个 Mod 的话先读）[/i]
+[/list]
+
+[line]
+
+[b][size=5]9. Disclaimer / 声明[/size][/b]
+A mod for personal use, with no compatibility guarantee. Replays contain in-game data only, no account information.
+[i]个人使用的 Mod，未做兼容性保证。录像只包含游戏内数据，不含任何账号信息。[/i]
